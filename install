@@ -69,8 +69,9 @@ if [ "$(uname)" == "Darwin" ]; then
     conda install -n hummingbot -y appnope
 fi
 
-# Add the project directory to module search paths.
-conda develop .
+# Add the project directory to module search paths: the conda.pth file `conda develop .` used to write (current conda
+# no longer has the `develop` command).
+python -c 'import sys, sysconfig; open(sysconfig.get_paths()["purelib"] + "/conda.pth", "a").write(sys.argv[1] + "\n")' "$(pwd)"
 
 # Expose the `hbot` CLI on PATH within the env. `conda develop` does not install console scripts,
 # so symlink the launcher into the env's bin directory.
