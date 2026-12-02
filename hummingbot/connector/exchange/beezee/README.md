@@ -200,7 +200,7 @@ new orders do not.
 - An order on a halted market is refused before signing.
 - When a tracked market becomes halted, one warning is logged and its open orders are cancelled. While the market
   stays halted, every status poll re-issues the cancel for orders that are still open and have no cancel in flight
-  (an order whose id was not known yet, a cancel that failed, or a create queued before the halt that executed).
+  (an order whose id was not known yet, a cancel that failed, or a create sent just before the halt that rested).
 - A tx refused with tradebin code 4017 (`denom is halted`) marks the market halted at once.
 - When the denom is no longer halted, the connector logs it once and trades again.
 

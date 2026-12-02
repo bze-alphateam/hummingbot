@@ -1363,8 +1363,9 @@ class BeezeeExchange(ExchangePyBase):
 
     async def _drop_gone_cancels(self, items: List[BatchedOrderMessage]) -> List[BatchedOrderMessage]:
         """Settles the batch's cancels whose order is no longer on the book and returns the other messages. The blocks
-        are read up to the latest height first, so a fill that took the order is booked before it ends. Nothing is
-        dropped when the book cannot be read."""
+        are read up to the latest height first, so a fill that took the order is booked before it ends; when they
+        cannot be read, those cancels are dropped without settling their orders. Nothing is dropped when the book
+        cannot be read."""
         gone: List[BatchedOrderMessage] = []
         try:
             for item in items:
@@ -1380,10 +1381,16 @@ class BeezeeExchange(ExchangePyBase):
             return items
         if not gone:
             return items
-        await self._update_order_status()
+        caught_up = await self._catch_up_blocks()
         for item in gone:
             order = self._order_tracker.fetch_tracked_order(item.client_order_id)
-            if order is not None and not order.is_done:
+            if not caught_up:
+                # Its fills may still be unread: the order stays as it is, until the blocks or a later cancel settle it.
+                self.logger().warning(
+                    f"Beezee cancel of order {item.client_order_id} refused: the order is no longer on the book, but the "
+                    f"blocks could not be read to book its fills. Leaving it as it is for now."
+                )
+            elif order is not None and not order.is_done:
                 state = self._off_book_state(order)
                 self.logger().info(
                     f"Beezee cancel of order {item.client_order_id} refused: order {order.exchange_order_id} is no longer "
@@ -1633,7 +1640,7 @@ class BeezeeExchange(ExchangePyBase):
         """Keeps cancelling the open orders on halted pairs until they are gone.
 
         Called on every halted-denoms refresh and status poll. A cancel can be deferred (exchange order id not
-        resolved yet) or fail, and a create queued before the halt still executes, so one attempt is not enough.
+        resolved yet) or fail, and a create sent just before the halt may still rest, so one attempt is not enough.
         An order with a cancel task running or a cancel tx awaiting confirmation is skipped.
         """
         for order in list(self.in_flight_orders.values()):
@@ -1829,8 +1836,10 @@ class BeezeeExchange(ExchangePyBase):
         if creates:
             await self._settle_creates(tx_hash, height, events, creates)
         if cancels:
-            # The blocks are read up to the tx first, so a fill that took a cancelled order before is booked.
-            await self._update_order_status()
+            # The blocks are read up to the tx first, so a fill that took a cancelled order before is booked. When
+            # they cannot be read, the cancels stay pending and the tx is looked up again on the next update.
+            if not await self._catch_up_blocks():
+                return
             for message in cancels:
                 await self._settle_cancel(message, events)
 
@@ -1860,8 +1869,9 @@ class BeezeeExchange(ExchangePyBase):
             )
             self._update_order_state(order, OrderState.FAILED)
         order_gone = is_order_not_found_error(code, codespace, raw_log)
-        if order_gone and cancels:
-            await self._update_order_status()
+        if order_gone and cancels and not await self._catch_up_blocks():
+            # A gone order is settled only once its fills are read: the cancels stay pending for the next lookup.
+            return
         for message in cancels:
             if self._pending_cancels.get(message.client_order_id) is not message:
                 # Settled meanwhile, e.g. filled in full by a block just read.
@@ -1902,10 +1912,11 @@ class BeezeeExchange(ExchangePyBase):
                 if outcome is None:
                     unmapped.append(message)
                     continue
-                self._pending_creates.pop(message.client_order_id)
                 order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-                if order is not None:
-                    rested = await self._settle_create(message, order, outcome, height) or rested
+                if order is None:
+                    self._pending_creates.pop(message.client_order_id)
+                    continue
+                rested = await self._settle_create(message, order, outcome, height) or rested
             if rested and (self._last_processed_height is None or height <= self._last_processed_height):
                 # A maker fill of a new order in a block already read was not booked: its id was not known yet.
                 self._rewind_heights.add(height)
@@ -1957,8 +1968,10 @@ class BeezeeExchange(ExchangePyBase):
     async def _settle_create(
         self, message: PendingOrderTx, order: InFlightOrder, outcome: TakerOutcome, height: int
     ) -> bool:
-        """Books the create's or fill entry's taker fills and settles it. True when it rests on the book."""
+        """Books the create's or fill entry's taker fills and settles it. True when it rests on the book. It leaves the
+        pending map only once nothing can fail any more, so an error keeps it for the next lookup."""
         market = await self._build_data_source().get_market_by_trading_pair(order.trading_pair)
+        self._pending_creates.pop(message.client_order_id, None)
         order.update_exchange_order_id(outcome.order_id)
         for event in outcome.fills:
             self._process_fill(order, market, event, height, fill_trade_id(event, "taker"), is_taker=True)
@@ -2029,12 +2042,19 @@ class BeezeeExchange(ExchangePyBase):
 
     async def _update_order_status(self):
         # Resting orders' fills and states come from the chain's order events, read block by block (see above).
+        await self._catch_up_blocks()
+
+    async def _catch_up_blocks(self) -> bool:
+        """Reads the blocks up to the latest height. False when that failed: then no order may be settled off the
+        book, since a fill that took it may still be unread."""
         try:
             await self._process_blocks()
+            return True
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self.logger().warning(f"Failed to read Beezee order events. Retrying on the next update. Error: {error}")
+            return False
 
     async def _process_blocks(self):
         async with self._block_processing_lock:
@@ -2263,11 +2283,13 @@ class BeezeeExchange(ExchangePyBase):
             # A fill never rests, so the book cannot tell its outcome.
             await self._finish_create_without_outcome(message, reason)
             return
-        self._pending_creates.pop(message.client_order_id, None)
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
         if order is None:
+            self._pending_creates.pop(message.client_order_id, None)
             return
+        # Read before the create leaves the pending map: a failed read keeps it for the next lookup.
         order_id, remaining = await self._unclaimed_order_on_book(order, partly_filled=True)
+        self._pending_creates.pop(message.client_order_id, None)
         if order_id is None:
             await self._finish_create_without_outcome(message, reason)
             return
@@ -2304,7 +2326,7 @@ class BeezeeExchange(ExchangePyBase):
     async def _resolve_restored_without_tx(self, height: int):
         """A restored order that has neither a tx nor an order id rests if the book holds an unclaimed order of ours
         with its side and price and its amount or less (the difference is booked as one fill), else it fails. It stays
-        pending while a queued create of the same pair, side, price and amount is unsettled, since that create may own
+        pending while a sent create of the same pair, side, price and amount is unsettled, since that create may own
         the book order, and until a book read succeeds."""
         for client_order_id in list(self._restored_without_tx):
             order = self._order_tracker.fetch_tracked_order(client_order_id)

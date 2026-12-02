@@ -472,6 +472,33 @@ class BeezeeFillTxTests(BeezeeSwapTestCase):
         await self._drain()
         self.assertEqual(1, len(self.mock_api.requests.get(("GET", URL(f"{REST_URL}{CONSTANTS.GET_TX_PATH_URL}/{FILL_TX}")), [])))
 
+    async def test_a_fill_whose_settling_failed_with_its_swap_settles_on_the_next_status_update(self):
+        quoted = swap_output(self.pool, "ubze", 20_000_000)
+        self._mock_simulate_gas(300000)
+        self._mock_broadcast(FILL_TX)
+        events = [taken(0, "20000000", "0.0003"), swap_event(1, "ubze", 20_000_000, USDC, quoted.output_amount)]
+        # The node's first answer has no usable height: settling the fill fails once, the swap still settles.
+        broken = tx(FILL_TX, H, events)
+        broken["tx_response"]["height"] = ""
+        self.mock_api.get(f"{REST_URL}{CONSTANTS.GET_TX_PATH_URL}/{FILL_TX}", payload=broken)
+        self.mock_api.get(f"{REST_URL}{CONSTANTS.GET_TX_PATH_URL}/{FILL_TX}", repeat=True, payload=tx(FILL_TX, H, events))
+        self._set_height(H)
+
+        [fill_id], [swap_id] = self.exchange.fill_orders_and_swap(
+            "BZE-USDC", "buy", [(Decimal("0.0003"), Decimal("20"))],
+            [BeezeeSwapRequest("BZE-USDC", "sell", Decimal("20"), Decimal("1"))],
+        )
+        await self._run_until(lambda: swap_id in self._event_ids(MarketEvent.SellOrderCompleted), "the swap did not settle")
+        await self._drain()
+        self.assertTrue(self._logged(logging.WARNING, f"Failed to settle the fill of Beezee swap tx {FILL_TX}"))
+        self.assertNotIn(fill_id, self._event_ids(MarketEvent.BuyOrderCompleted))
+
+        await self._status_update()
+        await self._run_until(lambda: fill_id in self._event_ids(MarketEvent.BuyOrderCompleted), "the fill did not settle")
+
+        fills = {fill.order_id: fill for fill in self.events[MarketEvent.OrderFilled].event_log}
+        self.assertEqual(f"{entry_id(0)}-{MAKER_ID}-taker", fills[fill_id].exchange_trade_id)
+
     async def test_a_refused_tx_fails_the_fill_and_the_swap(self):
         self.mock_api.post(f"{REST_URL}{CONSTANTS.SIMULATE_TX_PATH_URL}", status=400, payload={
             "code": 5, "message": "insufficient funds", "details": [],

@@ -271,6 +271,16 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
                 payload=blocks.get(height) or block_results(height),
             )
 
+    def _user_orders_url(self) -> re.Pattern:
+        return re.compile(rf"^{re.escape(REST_URL)}/bze/tradebin/user_market_orders/{ADDRESS}(\?.*)?$")
+
+    def _mock_live_book(self, order_ids: List[str]):
+        """`user_market_orders` answers whatever `self.book` holds at the time of the request."""
+        self.book = list(order_ids)
+        self.mock_api.get(self._user_orders_url(), repeat=True, callback=lambda url, **kwargs: CallbackResult(payload={
+            "list": [{"id": order_id, "market_id": BZE_USDC} for order_id in self.book], "pagination": {"next_key": None},
+        }))
+
     def _mock_user_orders(self, market_id: str, order_ids: List[str], repeat: bool = False):
         self.mock_api.get(
             re.compile(rf"^{re.escape(REST_URL)}/bze/tradebin/user_market_orders/{ADDRESS}(\?.*)?$"),
@@ -604,6 +614,78 @@ class BeezeeOrderTrackingTests(BeezeeChainTestCase):
 
         self.assertEqual([TAKER_FEE, []], [fill.trade_fee.flat_fees for fill in self.events[MarketEvent.OrderFilled].event_log])
 
+    async def test_a_book_read_error_while_settling_keeps_the_create_for_the_next_lookup(self):
+        orders = [
+            self._new_order("OID-A", TradeType.SELL, "1200", "0.0005", RESTED_TX),
+            self._new_order("OID-B", TradeType.BUY, "10", "0.0003", RESTED_TX),
+        ]
+        self._restore(orders, {"last_processed_height": H - 1, "cancels": {}, "creates": {
+            "OID-A": self._pending("OID-A", RESTED_TX, 0), "OID-B": self._pending("OID-B", RESTED_TX, 1),
+        }})
+        # The tx holds an id for A only, so B is settled from the book, whose first read fails.
+        self.mock_api.get(f"{REST_URL}{CONSTANTS.GET_TX_PATH_URL}/{RESTED_TX}", repeat=True, payload=tx(RESTED_TX, H, [
+            executed(oid(6810001), oid(6820001), "buy", "400000000", "0.0005"),
+            saved(oid(6820001), "sell", "800000000", "0.0005"),
+        ]))
+        self._set_height(H)
+        self._mock_blocks({H: block_results(H)})
+        self.mock_api.get(self._user_orders_url(), status=500, body="upstream timed out")
+        self._mock_user_orders(BZE_USDC, [oid(6820001), oid(6810900)], repeat=True)
+        self._mock_market_order(oid(6810900), "10000000", price="0.0003")
+
+        await self._status_update()
+        await self._run_until(lambda: self._logged(logging.WARNING, f"Failed to follow Beezee tx {RESTED_TX}"), "no read error")
+        await self._drain()
+        self.assertEqual(RESTED_TX, self._exchange_id("OID-B"))
+        self.assertEqual(["OID-B"], list(self._saved_state()["creates"]))
+
+        await self._status_update()
+        await self._run_until(lambda: self._exchange_id("OID-B") == oid(6810900), "B was not settled on the retry")
+        await self._drain()
+
+        self.assertEqual(oid(6820001), self._exchange_id("OID-A"))
+        self.assertEqual(
+            [("OID-A", Decimal("400"), Decimal("0.0005"), TAKER_FEE, f"{oid(6820001)}-{oid(6810001)}-taker")],
+            self._fill_log(),
+        )
+        self.assertEqual([], self._event_ids(MarketEvent.OrderFailure))
+
+    async def test_msg_exec_tx_attributes_a_create_and_a_fill_to_the_granter(self):
+        # Delegated mode: the bot key signs one MsgExec holding a create and a two-entry fill of the granter.
+        exec_tx = "E1" * 32
+        orders = [
+            self._new_order("OID-BID", TradeType.BUY, "10", "0.0002", exec_tx),
+            self._new_order("OID-F1", TradeType.BUY, "20", "0.0003", exec_tx),
+            self._new_order("OID-F2", TradeType.BUY, "10", "0.00031", exec_tx),
+        ]
+        pending = {
+            order.client_order_id: dict(
+                self._pending(order.client_order_id, exec_tx, index),
+                fill_group="OID-F1" if order.client_order_id.startswith("OID-F") else None,
+            )
+            for index, order in enumerate(orders)
+        }
+        self._restore(orders, {
+            "last_processed_height": H - 1, "creates": pending, "cancels": {}, "fills": {"OID-F1": "OID-F1", "OID-F2": "OID-F1"},
+        })
+        self._mock_tx(exec_tx, load_fixture("tx_exec_create_fill_v830.json"))
+        self._set_height(H)
+        self._mock_blocks({H: block_results(H)})
+
+        await self._status_update()
+        await self._run_until(
+            lambda: self._exchange_id("OID-BID") == oid(6820201) and self._state("OID-BID") == OrderState.OPEN
+            and "OID-F1" in self._event_ids(MarketEvent.BuyOrderCompleted)
+            and "OID-F2" in self._event_ids(MarketEvent.OrderCancelled),
+            "the MsgExec tx was not settled",
+        )
+
+        self.assertEqual(
+            [("OID-F1", Decimal("20"), Decimal("0.0003"), TAKER_FEE, f"{oid(6820202)}-{oid(6810600)}-taker")],
+            self._fill_log(),
+        )
+        self.assertEqual(oid(6820203), self._tracked("OID-F2").exchange_order_id)
+
     # --- resting orders, from the blocks ---
 
     async def test_maker_fill_comes_from_another_accounts_tx_in_the_block(self):
@@ -858,6 +940,42 @@ class BeezeeOrderTrackingTests(BeezeeChainTestCase):
 
         self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
         self._assert_fills([(Decimal("10"), Decimal("0.0003"), MAKER_FEE)])
+
+    async def _cancel_while_blocks_cannot_be_read(self, cancel_tx_response: Dict[str, Any]):
+        """OID-REST rests; once its cancel is sent the book no longer lists it, and block H + 3 cannot be read."""
+        self._mock_live_book([oid(6810887)])
+        self._restore([self._resting_buy()], {"last_processed_height": H + 2, "creates": {}, "cancels": {}})
+        self._set_height(H + 2)
+        await self._status_update()
+        await self._run_until(lambda: self._state("OID-REST") == OrderState.OPEN, "not open")
+        self.book = []
+        cancel_tx = cancel_tx_response["tx_response"]["txhash"]
+        self._mock_broadcast(cancel_tx)
+        self._mock_tx(cancel_tx, cancel_tx_response)
+        self._set_height(H + 4)
+        self.mock_api.get(self._block_url(H + 3), status=500, repeat=True, body="block results unavailable")
+
+        self.exchange.cancel("BZE-USDC", "OID-REST")
+        await self._run_until(lambda: self._logged(logging.WARNING, "Failed to read Beezee order events"), "no read error")
+        await self._drain()
+
+    async def test_cancel_tx_failed_with_4008_settles_nothing_while_the_blocks_cannot_be_read(self):
+        cancel_tx = "38" * 32
+        await self._cancel_while_blocks_cannot_be_read(
+            tx(cancel_tx, H + 4, [], code=4008, codespace="tradebin", raw_log="order not found")
+        )
+
+        # The order's fills may still be unread: it is not closed, and its cancel waits for the next lookup.
+        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertEqual([], self._event_ids(MarketEvent.BuyOrderCompleted))
+        self.assertEqual(["OID-REST"], list(self._saved_state()["cancels"]))
+
+    async def test_cancel_tx_settles_nothing_while_the_blocks_cannot_be_read(self):
+        cancel_tx = "39" * 32
+        await self._cancel_while_blocks_cannot_be_read(tx(cancel_tx, H + 4, [canceled(oid(6810887))]))
+
+        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertEqual(["OID-REST"], list(self._saved_state()["cancels"]))
 
     # --- restart ---
 

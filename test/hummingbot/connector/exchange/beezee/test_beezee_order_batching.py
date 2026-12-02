@@ -185,6 +185,8 @@ class FakeNode:
     taker_book: Dict[Tuple[str, str, Decimal], int] = field(default_factory=dict)
     # Blocks of other accounts' txs added before the next landed tx.
     other_blocks: int = 0
+    # While set, every block read is refused (e.g. pruned or a node down).
+    fail_block_reads: bool = False
     # While set, a broadcast reaches the node but its answer waits for this future.
     check_tx_gate: Optional[asyncio.Future] = None
     # While set, a simulation reaches the node but its answer waits for this future.
@@ -302,6 +304,8 @@ class FakeNode:
         self.blocks[height] = block_results(height, events)
 
     def block_results_answer(self, url, **kwargs) -> CallbackResult:
+        if self.fail_block_reads:
+            return CallbackResult(status=500, body="block results unavailable")
         height = int(URL(url).query["height"])
         return CallbackResult(payload=self.blocks.get(height) or block_results(height))
 
@@ -886,6 +890,26 @@ class BeezeeOrderBatchingTests(BeezeeBatchingTestCase):
         self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
         self.assertEqual({}, self._failure_messages())
         self._assert_fills([(Decimal("12"), Decimal("0.0006"), MAKER_FEE)])
+
+    async def test_a_cancel_refused_because_its_order_is_gone_settles_nothing_while_the_blocks_cannot_be_read(self):
+        await self._restore_resting([self._resting("OID-GONE", "BZE-USDC", oid(6810031), "12000000", "0.0006")])
+        del self.node.resting[oid(6810031)]
+        self.node.add_block([
+            executed(oid(6810031), oid(6830031), "sell", "12000000", "0.0006", maker=ADDRESS, taker=OTHER_ADDRESS),
+        ])
+        self.node.fail_block_reads = True
+
+        self.exchange.cancel("BZE-USDC", "OID-GONE")
+        await self._settle()
+        self.windows[-1].set_result(None)
+        await self._run_until(lambda: self._logged(logging.WARNING, "Leaving it as it is for now"), "the refusal was not handled")
+        await self._settle()
+
+        # Its fill is still unread, so it is neither closed as cancelled nor as filled.
+        self.assertEqual(OrderState.OPEN, self._state("OID-GONE"))
+        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertEqual([], self._event_ids(MarketEvent.SellOrderCompleted))
+        self.assertEqual([], self.node.landed)
 
     async def test_a_batch_refused_for_a_gone_order_sends_the_other_cancels_in_one_tx(self):
         orders = [
