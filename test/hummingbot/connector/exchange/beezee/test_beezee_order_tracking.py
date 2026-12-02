@@ -11,6 +11,7 @@ from aioresponses import CallbackResult, aioresponses
 from yarl import URL
 
 from hummingbot.connector.exchange.beezee import beezee_constants as CONSTANTS
+from hummingbot.connector.exchange.beezee.beezee_exchange import BeezeeExchange
 from hummingbot.connector.exchange.beezee.beezee_utils import (
     BeezeeConfigMap,
     BeezeeCustomNetworkMode,

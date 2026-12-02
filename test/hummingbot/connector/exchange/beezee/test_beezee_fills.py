@@ -67,7 +67,6 @@ def returned(index: int, amount: str, reason: str, side: str = "buy") -> Dict[st
     return refunded(entry_id(index), side, amount, reason)
 
 
-
 class BeezeeFillEntriesTests(unittest.TestCase):
     def test_our_side_maps_to_the_side_of_the_resting_orders(self):
         self.assertEqual("sell", resting_side("buy"))
