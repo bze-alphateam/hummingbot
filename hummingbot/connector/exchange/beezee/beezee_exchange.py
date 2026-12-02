@@ -2208,7 +2208,8 @@ class BeezeeExchange(ExchangePyBase):
 
     def _settle_resting_order(self, client_order_id: str, ended: bool):
         order = self._order_tracker.fetch_order(client_order_id)
-        if order is None or order.is_done:
+        # Not `is_done`: that is already true once the fills cover the order, and then it still has to end FILLED here.
+        if order is None or order.current_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED):
             return
         if order.executed_amount_base >= order.amount:
             self._pending_cancels.pop(client_order_id, None)

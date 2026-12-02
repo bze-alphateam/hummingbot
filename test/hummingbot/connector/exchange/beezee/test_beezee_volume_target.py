@@ -493,11 +493,11 @@ class BeezeeVolumeTargetTests(unittest.IsolatedAsyncioTestCase):
     # === Costs ===
 
     async def test_fee_cap_stops_the_day_and_resets_at_utc_midnight(self):
-        strategy = self._strategy(max_daily_fee_spend=Decimal("0.202"))
+        strategy = self._strategy(max_daily_fee_spend=Decimal("0.301"))
         await self._run_until(NOON)
         self._self_fill(self._last_batch(), 1)
         self.connector.gas_paid = Decimal("0.2")
-        # 0.002 tradebin + 0.2 gas >= 0.202.
+        # 0.101 tradebin (maker + taker fee) + 0.2 gas >= 0.301.
         await self._run_until(NOON + 300)
         self.assertEqual(1, len(self.connector.batches))
         self.assertIn("fee cap", strategy._last_skip_reason)
@@ -510,7 +510,7 @@ class BeezeeVolumeTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal("0"), strategy.spend_today)
 
     async def test_spend_below_the_cap_keeps_trading(self):
-        self._strategy(max_daily_fee_spend=Decimal("0.2021"))
+        self._strategy(max_daily_fee_spend=Decimal("0.3011"))
         await self._run_until(NOON)
         self._self_fill(self._last_batch(), 1)
         self.connector.gas_paid = Decimal("0.2")
@@ -577,7 +577,7 @@ class BeezeeVolumeTargetTests(unittest.IsolatedAsyncioTestCase):
         self._self_fill(self._last_batch(), 1)
         self.connector.gas_paid = Decimal("0.05")
         filled = self._last_batch()[0].amount * Decimal("335")
-        expected = (Decimal("0.052") / filled * 1000).quantize(Decimal("0.000001"))
+        expected = ((MAKER_FEE + TAKER_FEE + Decimal("0.05")) / filled * 1000).quantize(Decimal("0.000001"))
         self.assertEqual(f"{expected} BZE", self._status_value(strategy, "Cost per 1,000"))
 
     # === Leftover legs and filled volume ===
