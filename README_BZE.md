@@ -488,12 +488,13 @@ units. It refreshes every `anchor_refresh_seconds` (two requests;
 - When the book mid is more than `max_anchor_deviation_pct` away from the anchor, the cycle pauses: volume there would
   print an off-market price, and fixing the book is arbitrage's job. Not checked on the `book_mid` fallback.
 
-**Cost.** Tradebin charges each order its fee when the tx runs: the taker fee only when an opposite order already
-rests at that price from an earlier block, else the maker fee. Both legs of a cycle land in the same tx, so neither is
-on the book when the other is signed, and both pay the maker fee (mainnet: 2 x 0.001 BZE). The tx pays gas once for both
-legs, about 0.003 BZE. A cycle costs about 0.005 BZE, so about 1.5 BZE a day at `cycle_seconds: 300` (288 cycles),
-whatever the volume. The wallet needs the BZE for that, the base for the
-sell leg and the quote for the buy leg; a cycle without both balances is skipped. The counters live in memory: a
+**Cost.** Tradebin charges each order its fee when it runs in the tx: the taker fee when an opposite order rests at
+that price, also one placed earlier in the same tx, else the maker fee. Both legs of a cycle land in the same tx: the
+first rests and pays the maker fee, the second crosses it and pays the taker fee. On mainnet params that is
+1,000 + 100,000 ubze = **0.101 BZE** per cycle (0.002 BZE on chain v8.2.0, when both legs paid the maker fee), plus gas
+for the tx, about 0.003 BZE. So the default `max_daily_fee_spend` of 100 BZE allows about 950 cycles a day, and
+`cycle_seconds: 300` (288 cycles) costs about 30 BZE a day, whatever the volume. The wallet needs the BZE for that,
+the base for the sell leg and the quote for the buy leg; a cycle without both balances is skipped. The counters live in memory: a
 restart starts the day's volume and spend from zero.
 
 **Run.** `cp conf/scripts/beezee_volume_target.yml.example hb/conf/scripts/beezee_volume_target.yml` (mount
@@ -511,7 +512,7 @@ several ticks apart (see "Seeding the book"). Checks:
       moment; the side that goes first alternates.
 - [ ] No other address's order was filled by the bot: every trade of the bot's address has the bot on both sides.
 - [ ] Base and quote balances are unchanged apart from fees + gas.
-- [ ] With `max_daily_fee_spend` set low (e.g. 0.02), it stops after about 4 cycles with "daily fee cap reached".
+- [ ] With `max_daily_fee_spend` set low (e.g. 0.3), it stops after about 3 cycles with "daily fee cap reached".
 - [ ] A spread of one tick (or an empty side) skips the cycle with that reason in `status`.
 - [ ] Take one leg from a second wallet before it fills: the next cycle cancels the other leg, and only the filled
       amount counts.
@@ -605,18 +606,16 @@ crossing limit order, it never leaves an order resting: what does not match at t
     market, a level with a non-positive price or amount, more than 50 entries, or every level below the minimum.
 - **Fill and swap in one tx.** `connector.fill_orders_and_swap(trading_pair, side, levels, [BeezeeSwapRequest(...)])`
   sends the `MsgFillOrders` and then one `MsgMultiSwap` per swap in a single tx (not batched), e.g. buying on the book
-  and selling the same amount on the pool. The tx passes or fails as a whole. The swaps settle in the tx; the fill
-  settles at the end of the block and may be refunded in part, which the swaps cannot follow. Returns the fill's and
-  the swaps' client order ids.
-- **Tracked as taker orders.** Each entry is a limit order at its price and amount (exchange id = the tx hash),
-  followed by its own queue `message_id` like a create. Every match is an `OrderFilledEvent`. The taker fee is paid
-  once per message, so it goes on the first fill of any of its entries. Once the chain has processed the message, an
-  entry that got its full amount is completed; otherwise it ends `CANCELED` with the fills it got (the rest was
-  refunded), and the balances are read again. Chain v8.3.0 announces the refund with `OrderMessageRefundedEvent`.
-  v8.2.0 emits nothing for it, so a fill that matched nothing leaves no event at all: the connector then reads the
-  tradebin queue store at the block height (RPC `abci_query`) and takes the message as processed once it is gone.
-  An entry with no outcome within 20 blocks fails with a warning. A fill in flight at a stop is resumed from its tx
-  after the restart; one stopped before its tx was known fails, since whether it was sent is unknown.
+  and selling the same amount on the pool. The tx passes or fails as a whole. The fill executes first and may be
+  refunded in part, which the swaps cannot follow; both settle from one read of the tx. Returns the fill's and the
+  swaps' client order ids.
+- **Tracked as taker orders.** Each entry is a limit order at its price and amount (exchange id = the tx hash, then
+  the entry's order id) and settles in its tx like a create. Every match is an `OrderFilledEvent`. The taker fee is
+  paid once per message, so it goes on the first fill of its first entry that filled. An entry that got its full
+  amount is completed; otherwise it ends `CANCELED` with the fills it got, and the reason the chain refunded the rest
+  is logged (`no_match`, `unfilled_remainder` or `max_fills_reached`). The balances are read again once per fill tx.
+  A fill in flight at a stop is resumed from its tx after the restart; one stopped before its tx was known fails,
+  since whether it was sent is unknown.
 - **Matching your own orders.** The chain fills the resting orders at a price in their order, whoever placed them,
   so a fill at a price where this wallet also rests an order may take that order too.
 
@@ -965,7 +964,8 @@ route through USDC. Copy a config to `hb/conf/scripts/` (or `hb/conf/controllers
 - **You want resting quotes on the book**: pool-anchored market making. It quotes around the pool price, which on most
   BZE pairs is deeper and harder to push than the book's own mid. With hedge mode it keeps the inventory flat.
 - **You want volume**: pool volume prints it on the pool with round trips (cost: pool fee + 2 taker fees + gas per
-  round trip). To print it on the order book instead, see "Volume target" (cost: 2 maker fees + gas per cycle).
+  round trip). To print it on the order book instead, see "Volume target" (cost: a maker and a taker fee + gas per
+  cycle).
 - **You want to defend a price range**: price support bands. It buys below the floor and sells above the ceiling,
   within daily or total budgets.
 - **A treasury buys back or sells down** a set amount over hours or days: treasury TWAP, one capped slice at a time on
@@ -1131,47 +1131,63 @@ bzed tx tradebin create-market ubze factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69p
 Then restart the client: `status` shows `order book + pool` for the pair. The run itself follows "Testnet run" with the
 config of the script.
 
-## Connector behaviour on chain v8.2.0
+## Connector behaviour (chain v8.3.0 or later)
 
+- **Chain version.** This connector supports chain v8.3.0 or later only, where tradebin executes every create, fill
+  entry and cancel inside its tx (no `EndBlock` order queue). The last image for chain v8.2.0 is
+  `ghcr.io/bze-alphateam/hummingbot:4a77cfe5`; setups still on v8.2.0 pin it. **After upgrading from a pre-v8.3.0
+  image, cancel all open orders before stopping the old bot**, and start the new one with no open orders: a tracking
+  state saved by the old image is still read, but its txs hold no order ids, so its orders are settled from the book
+  (safe, not exact).
 - **Wallet modes.** `wallet` takes a hex private key. `wallet_mnemonic` takes a BIP39 mnemonic (optional passphrase)
   and derives the key on `hd_path`, default `m/44'/118'/0'/0/0`, the same as `bzed keys add --recover`. The
   derivation is pinned by a test against the address `bzed` v8.2.0 recovers from the public BIP39 test mnemonic.
   `delegated` and `delegated_mnemonic` take the same key forms for the bot key, plus `granter_address` (see
   "Delegated account"); their tx shape is pinned by a test against `bzed tx authz exec --fee-granter`.
-- **Gas.** Every create and cancel is simulated first. Gas limit = `ceil(gas_used × gas_adjustment)` + the queue
-  extra below, fee = `ceil(gas limit × gas_price)` in ubze. Defaults: `gas_price` `0.01` (the mainnet public-node
+- **Gas.** Every create and cancel is simulated first. Gas limit = `ceil(gas_used × gas_adjustment)` + 30,000 for the
+  fee deduction (the zero-fee simulation skips it), fee = `ceil(gas limit × gas_price)` in ubze. Defaults: `gas_price` `0.01` (the mainnet public-node
   minimum), `gas_adjustment` `1.3`. Both are network settings. A failed simulation is never broadcast. The fixed
   `create_order_gas_limit` / `cancel_order_gas_limit` settings are gone, and old configs that still have them load
   and ignore them.
-- **Several orders in one block.** Tradebin queues every create and cancel and runs the queue at the end of the
-  block. A create pays extra gas for each message already queued on its market in that block: the tradebin param
-  `orderBookQueueMessageScanExtraGas` (5000) plus the store reads of that message (about 6,200 gas per message on
-  testnet). The simulation runs on the last committed state, where the queue is empty, so it cannot see this. With
-  `gas_adjustment` alone, the tenth single-create tx of a burst would need about 1.53× its simulated gas: the txs
-  beyond 1.3× ran out of gas (code 11). So, for each create, the connector adds that per-message gas once for every
-  message of its own still waiting for a block on the same market (its tx was broadcast but is not found in a block
-  yet). The scan param is read from the chain with the trading fees. Messages of other accounts in the same block
-  are not known in advance: the `gas_adjustment` slack covers about three of them for a single create. Once a block
-  holds more than `orderBookExtraGasWindow` (100) queued tradebin messages, each further create also pays
-  `orderBookQueueExtraGas` (25,000) per message over that window, which the connector cannot foresee: on such a busy
-  block creates cost much more and may run out of gas. A create that runs out of gas fails like any other failed
-  create tx.
+- **Several orders in one block.** There is no order queue: each create matches inside its own tx, and that matching
+  is part of the simulated gas (crowded price levels and `fillOrdersExtraGas` included), so no extra is added for
+  other messages of the block. The simulation runs on the last committed state: when another account's order lands
+  at exactly the price of one of ours earlier in the same block, our create crosses it for real and uses more gas
+  than simulated. The `gas_adjustment` slack covers a little of that; a create that runs out of gas fails its whole
+  tx (cancels included) like any other failed tx.
 - **Trading fees.** The tradebin maker/taker fees (flat amounts, in ubze on mainnet) are read from the chain params
   and added to every order's fee estimate, so PnL and profitability checks include them.
 - **Halted markets.** A market whose base or quote denom is halted by governance is exit-only: the connector refuses
   new orders on it, cancels its open orders (and keeps cancelling any still open while the halt lasts), and trades
   again once the halt is lifted. The halted list is read at start and every 60 s, and a tx refused with
   `denom is halted` takes effect at once.
-- **Order tracking.** The order book is asynchronous: a tx only queues the order, and the chain executes it in that
-  block or a later one. The connector looks up each create/cancel tx for its queue `message_id`, then reads the blocks
-  (RPC `/block_results`) for the events carrying that id: fills, the saved order and its id, the cancel. A resting
-  order's later fills and its cancel are matched by its order id, so a cancel made outside the bot (or sent by a
-  `stop` right before the bot exited) is seen in its block. An order with no outcome within 20 blocks of its tx is marked
-  failed. A partial fill whose rest the chain refunds ends `CANCELED` with its fills. After a restart, missed fills
-  are read back from the last processed block (up to 1000 blocks); beyond that the connector reconciles resting
-  orders from the chain and logs a warning. A create that far behind takes its unclaimed order on the book, even a
-  partly filled one (the difference booked as one fill), and fails only when the book has none. The RPC endpoint must
-  serve `/block_results` for recent heights.
+- **Order tracking.** Each tx is looked up once after its broadcast, and its result settles all of its messages.
+  Every create and fill entry gets a 24-digit order id before it executes, from one counter, so the k-th distinct id
+  among the account's order events of the tx belongs to its k-th create or fill entry (this needs no `msg_index`, so
+  it works inside `MsgExec` too). A create's `OrderExecutedEvent`s are its taker fills; it then rests
+  (`OrderSavedEvent`, or `OrderAmendedEvent` when it merged into an order of the same account at that price; the id is
+  the new one and the old id is logged) → `OPEN` / `PARTIALLY_FILLED`, has its rest refunded
+  (`OrderMessageRefundedEvent`, reason and amount logged at INFO: `no_match`, `unfilled_remainder`,
+  `below_min_amount` or `max_fills_reached`, the last when it examined 500 resting orders) → `CANCELED` with its fills,
+  or filled in full → `FILLED`. A cancel ends with its `OrderCanceledEvent` (`FILLED` when the fills cover the order).
+  A failed tx placed and cancelled nothing: its creates fail and its cancelled orders stay open. Should a tx ever hold
+  fewer ids than creates, the error is logged and those creates are settled from the book, never failed outright.
+- **Trade ids.** `{taker order id}-{maker order id}-taker` and `-maker`, built from the `OrderExecutedEvent` alone,
+  so the tx and the block scan give the same id. A self-filled trade gives both legs a fill with the same prefix.
+- **Maker fills from blocks.** Resting orders are followed through the blocks (RPC `/block_results`, every block once
+  in order, missed heights included): an `OrderExecutedEvent` with the account as maker on a resting order is a maker
+  fill, an `OrderCanceledEvent` of one with no cancel of the bot pending was made outside the bot (`CANCELED`), and an
+  `OrderAmendedEvent` whose `previous_id` is one of them was a create outside the bot that merged it (`CANCELED`
+  with a warning, balances read again). A taker side is never booked from blocks, so nothing counts twice. When a
+  create rests after its block was already read, that block is read once more for maker fills. After a restart,
+  missed fills are read back from the last processed block (up to 1000 blocks); beyond that the connector reconciles
+  resting orders from the chain and logs a warning. The RPC endpoint must serve `/block_results` for recent heights.
+- **Stale cancels (4008).** A cancel of an order that is already gone (filled, cancelled from the dapp, merged) is
+  refused with tradebin code 4008 `order not found`. The connector reads the blocks up to the latest height (so a fill
+  that took it is booked) and ends the order `FILLED` or `CANCELED`. In a batch it drops the cancels whose order is no
+  longer on the book and sends the rest once more in one tx. When the batch passed simulation and its tx then failed
+  with 4008 (the order filled in between), the whole tx was reverted: its creates fail, the gone order is settled from
+  the book and the other cancelled orders stay open, so the strategy cancels them again.
 - **Restart with open orders.** After a crash, `docker kill` or a container restart, the bot keeps working with the
   previous run's orders instead of cancelling them, so the book never goes empty and no create fee is paid twice.
   Start the same strategy file again: the saved tracking state brings the orders back, and when the strategy starts,
@@ -1194,8 +1210,9 @@ config of the script.
   `max_messages_per_tx` messages (default `25`; a larger batch is split into consecutive txs). Cancels come first, so
   stale levels leave the book in the same tx that places the new ones. `batch_order_create` / `batch_order_cancel`
   send their tx as soon as every order of the call is submitted, without waiting for the window. If the chain refuses
-  a batch in simulation, the creates on a market it names as halted are failed and the rest is simulated once more;
-  any other refusal sends each message in its own tx, so only the bad order fails with the chain's error. A sequence
+  a batch in simulation, a stale cancel (4008, above) or the creates on a market it names as halted are dropped and
+  the rest is simulated once more; any other refusal sends each message in its own tx, so only the bad order fails
+  with the chain's error. A sequence
   mismatch re-signs the whole batch once. The 30 tx/min limit counts batch txs, and the messages of one tx share one
   tx lookup. Both settings are top-level keys of the connector config (`batch_window_ms: 0` still batches whatever
   is submitted together, but waits for nothing).
@@ -1203,8 +1220,9 @@ config of the script.
   taken out of the batch: nothing is sent and the order ends `CANCELED` (so a `stop` during the window places
   nothing). If its create tx is already on its way, the cancel is sent as soon as the chain gives the order its id,
   and a refused batch's single-send fallback skips that create.
-- **Fee bookkeeping.** The chain charges the tradebin fee once per order when the create runs, so the connector books
-  it on the order's first fill only. It is the taker fee only when the fill crossed an order that rested before the
-  create's tx block; crossing an order saved in that block or later (both legs of a same-tx self-fill) books the maker
-  fee, as the chain charged. An order that rests and never fills still paid the maker fee, which Hummingbot
-  cannot record without a fill.
+- **Fee bookkeeping.** The chain charges the tradebin fee once per order when the create runs in its tx, so the
+  connector books it on the order's first fill only. It is the taker fee when the create crossed an opposite order at
+  its price in its own tx, also one placed earlier in the same tx: in a same-tx self-fill the first leg rests and pays
+  the maker fee, the second crosses it and pays the taker fee. Later fills of a resting order are maker fills. An
+  order that rests and never fills still paid the maker fee, and one refunded in full (e.g. `below_min_amount` next to
+  opposite orders) still paid the taker fee; Hummingbot cannot record either without a fill.

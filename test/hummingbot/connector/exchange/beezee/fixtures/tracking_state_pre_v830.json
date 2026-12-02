@@ -1,0 +1,17 @@
+{
+  "last_processed_height": 4514461,
+  "creates": {
+    "OID-OLD": {
+      "client_order_id": "OID-OLD",
+      "tx_hash": "7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B7B",
+      "msg_index": 0,
+      "order_id": null,
+      "tx_height": 4514462,
+      "message_id": "000000000000000000000000",
+      "next_height": 4514462,
+      "fill_group": null
+    }
+  },
+  "cancels": {},
+  "fills_counted_through": {}
+}

@@ -73,6 +73,10 @@ class BeezeeTxRefusedError(IOError):
     def is_denom_halted(self) -> bool:
         return is_denom_halted_error(self.code, self.codespace, self.chain_message)
 
+    @property
+    def is_order_not_found(self) -> bool:
+        return is_order_not_found_error(self.code, self.codespace, self.chain_message)
+
 
 class BeezeeTxGuard(Protocol):
     """Watches the txs of a data source: it can stop a tx before it is sent and hears of every refusal."""
@@ -99,6 +103,14 @@ def is_denom_halted_error(code: Optional[int], codespace: Optional[str], message
     if code == CONSTANTS.DENOM_HALTED_ERROR_CODE and codespace == CONSTANTS.TRADEBIN_CODESPACE:
         return True
     return CONSTANTS.DENOM_HALTED_ERROR_MESSAGE in (message or "").lower()
+
+
+def is_order_not_found_error(code: Optional[int], codespace: Optional[str], message: Optional[str]) -> bool:
+    """A MsgCancelOrder of an order no longer on the book (tradebin 4008). A delivered tx carries the code; a
+    simulation refusal only the chain's text, which ends with the error's description."""
+    if code is not None or codespace is not None:
+        return code == CONSTANTS.ORDER_NOT_FOUND_ERROR_CODE and codespace == CONSTANTS.TRADEBIN_CODESPACE
+    return CONSTANTS.ORDER_NOT_FOUND_ERROR_MESSAGE in (message or "").lower()
 
 
 class BeezeeAPIDataSource:
@@ -146,7 +158,6 @@ class BeezeeAPIDataSource:
         self._tx_lock = asyncio.Lock()
         self._cached_account_number: Optional[int] = None
         self._next_account_sequence: Optional[int] = None
-        self._queue_message_scan_gas = CONSTANTS.DEFAULT_QUEUE_MESSAGE_SCAN_GAS
         # Gas fees of the txs accepted at broadcast, in base units of the native denom.
         self._gas_fees_paid = 0
         self._tx_guard: Optional[BeezeeTxGuard] = None
@@ -236,21 +247,6 @@ class BeezeeAPIDataSource:
     async def get_block_results(self, height: int) -> Dict[str, Any]:
         return await self._rpc_request(CONSTANTS.BLOCK_RESULTS_PATH_URL, params={"height": height})
 
-    async def is_queue_message_pending(self, market_id: str, message_id: str, height: int) -> Optional[bool]:
-        """Whether the tradebin queue still held the message in the state committed at `height` (raw store read).
-
-        A queued message is deleted in the EndBlock that processes it, so False at the height of its tx block, or of
-        any block after it, means it was processed by then. None when the node cannot answer for that height.
-        """
-        key = f"{CONSTANTS.QUEUE_MESSAGE_KEY_PREFIX}{market_id}/{message_id}/".encode()
-        result = await self._rpc_request(CONSTANTS.ABCI_QUERY_PATH_URL, params={
-            "path": f'"{CONSTANTS.TRADEBIN_STORE_QUERY_PATH}"', "data": f"0x{key.hex()}", "height": height,
-        })
-        response = result.get("response") or {}
-        if int(response.get("code") or 0) != 0:
-            return None
-        return bool(response.get("value"))
-
     async def _paged_request(self, path_url: str, item_key: str, params: Optional[Dict[str, Any]] = None, page_limit: int = CONSTANTS.DEFAULT_MARKET_PAGE_SIZE, headers: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
         next_key: Optional[str] = None
@@ -267,24 +263,7 @@ class BeezeeAPIDataSource:
         return items
 
     async def get_tradebin_params(self) -> Dict[str, Any]:
-        params = (await self._request(CONSTANTS.TRADEBIN_PARAMS_PATH_URL)).get("params", {})
-        raw_scan_gas = next(
-            (params[key] for key in ("orderBookQueueMessageScanExtraGas", "order_book_queue_message_scan_extra_gas") if key in params),
-            None,
-        )
-        try:
-            self._queue_message_scan_gas = int(raw_scan_gas) if raw_scan_gas is not None else CONSTANTS.DEFAULT_QUEUE_MESSAGE_SCAN_GAS
-        except (TypeError, ValueError):
-            self._queue_message_scan_gas = CONSTANTS.DEFAULT_QUEUE_MESSAGE_SCAN_GAS
-        return params
-
-    def queued_message_gas(self, market_id: str) -> int:
-        """Extra gas a create on `market_id` pays for each message queued on that market before it in the same block.
-
-        The scan gas comes from the tradebin params of the last `get_tradebin_params` call (the chain default before).
-        """
-        message_bytes = 2 * len(market_id) + CONSTANTS.QUEUE_MESSAGE_FIXED_BYTES
-        return self._queue_message_scan_gas + CONSTANTS.KV_ITER_NEXT_COST_FLAT + CONSTANTS.KV_READ_COST_PER_BYTE * message_bytes
+        return (await self._request(CONSTANTS.TRADEBIN_PARAMS_PATH_URL)).get("params", {})
 
     async def get_trade_fees(self) -> Dict[str, Optional[TokenAmount]]:
         """Returns the tradebin maker and taker fees as flat token amounts in display units.
@@ -600,8 +579,9 @@ class BeezeeAPIDataSource:
         """Simulates the messages for gas, then signs and broadcasts them in a single tx.
 
         gas limit = ceil(gas_used * gas_adjustment) + extra_gas + FEE_DEDUCTION_GAS, fee = ceil(gas limit * gas_price)
-        in the native denom. `extra_gas` covers what the simulation cannot see, e.g. messages queued earlier in the same
-        block. FEE_DEDUCTION_GAS covers the fee deduction, which the zero-fee simulation skips.
+        in the native denom. `extra_gas` covers what the simulation cannot see, which runs on the last committed state
+        (the connector's own txs pass none). FEE_DEDUCTION_GAS covers the fee deduction, which the zero-fee simulation
+        skips.
         A refused simulation is never broadcast. An account sequence mismatch, in simulation or at broadcast,
         resets the cached sequence and retries once; any other refusal raises BeezeeTxRefusedError. Any failure
         before the broadcast resets the cached sequence. Calls are serialized from sequence reservation to
