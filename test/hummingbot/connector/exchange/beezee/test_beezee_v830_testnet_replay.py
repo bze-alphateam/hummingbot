@@ -244,9 +244,10 @@ class BeezeeTestnetWalletReplayTests(BeezeeTestnetReplayTestCase):
     async def test_cancel_batch_cancels_each_of_its_orders(self):
         response, tx_hash, height = tx_info("tx_cancel_batch_v830_testnet.json")
         create_batch, create_tx, _ = tx_info("tx_create_batch_v830_testnet.json")
-        orders = self._created_orders(create_batch, create_tx)
-        for index, order in enumerate(orders):
-            order.update_exchange_order_id(oid(62391 + index))
+        orders = [
+            self._new_order(order.client_order_id, order.trade_type.name.lower(), order.amount, order.price, oid(62391 + index))
+            for index, order in enumerate(self._created_orders(create_batch, create_tx))
+        ]
         self._restore(orders, {"last_processed_height": height - 1, "creates": {}, "cancels": {
             order.client_order_id: {"client_order_id": order.client_order_id, "tx_hash": tx_hash, "order_id": order.exchange_order_id}
             for order in orders
@@ -254,13 +255,15 @@ class BeezeeTestnetWalletReplayTests(BeezeeTestnetReplayTestCase):
         self._mock_tx(tx_hash, response)
         self._set_height(height)
         self._mock_blocks({height: load_fixture("block_results_cancel_batch_v830_testnet.json")})
-        self._book()
+        # The book as read before the cancel tx: the orders still rest.
+        self._book(*[order.exchange_order_id for order in orders])
 
         await self._status_update()
         await self._run_until(
             lambda: {order.client_order_id for order in orders} <= set(self._event_ids(MarketEvent.OrderCancelled)),
             "the cancels were not confirmed",
         )
+        await self._drain()
 
         self.assertEqual([], self._fill_log())
         self.assertEqual({}, self._saved_state()["cancels"])
@@ -478,13 +481,15 @@ class BeezeeTestnetDelegatedReplayTests(BeezeeTestnetReplayTestCase):
         self._mock_tx(tx_hash, response)
         self._set_height(height)
         self._mock_blocks({height: block_results(height, tradebin_events(response))})
-        self._book()
+        # The book as read before the cancel tx: the orders still rest.
+        self._book(*[order.exchange_order_id for order in orders])
 
         await self._status_update()
         await self._run_until(
             lambda: {"OID-B1", "OID-B2", "OID-S2"} <= set(self._event_ids(MarketEvent.OrderCancelled)),
             "the cancels were not confirmed",
         )
+        await self._drain()
 
         self.assertEqual({}, self._saved_state()["cancels"])
 
