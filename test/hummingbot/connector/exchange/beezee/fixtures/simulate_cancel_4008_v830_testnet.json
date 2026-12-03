@@ -1,0 +1,5 @@
+{
+  "code": 2,
+  "message": "failed to execute message; message index: 0: order not found [cosmos/cosmos-sdk@v0.53.8/baseapp/baseapp.go:1052] with gas used: '53890'",
+  "details": []
+}

@@ -220,14 +220,19 @@ class FakeNode:
                 "code": 32, "message": f"account sequence mismatch, expected {self.sequence}, got {sent.sequence}",
             })
         refusal = self.refuse_simulation(sent)
+        status = 400
         if refusal is None:
+            status = 500
+            # As the testnet node answered it (chain v8.3.0, fixtures/simulate_cancel_4008_v830_testnet.json): HTTP 500,
+            # gRPC code 2, and neither the tradebin codespace nor the code 4008.
             refusal = next((
-                f"failed to execute message; message index: {index}: order not found"
+                f"failed to execute message; message index: {index}: order not found "
+                f"[cosmos/cosmos-sdk@v0.53.8/baseapp/baseapp.go:1052] with gas used: '53890'"
                 for index, message in enumerate(sent.messages)
                 if message.kind == "cancel" and message.order_id not in self.resting
             ), None)
         if refusal is not None:
-            return CallbackResult(status=400, payload={"code": 2, "message": refusal, "details": []})
+            return CallbackResult(status=status, payload={"code": 2, "message": refusal, "details": []})
         return CallbackResult(payload={"gas_info": {"gas_used": str(80000 * len(sent.messages))}})
 
     async def check_tx(self, url, **kwargs) -> CallbackResult:
