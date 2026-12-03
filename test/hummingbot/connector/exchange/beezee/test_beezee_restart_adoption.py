@@ -423,6 +423,20 @@ class BeezeeRestoredWithoutTxTests(RestartedPmmTestCase):
             (fill.amount, fill.price) for fill in self.events[MarketEvent.OrderFilled].event_log
         ])
 
+    async def test_bigger_book_order_at_its_price_is_taken_with_a_merge_warning(self):
+        # The account holds one order per side and price: a bigger one there was merged with another order of it.
+        self._book_order(self.BOOK_ID, "15000000")
+        await self._restart_without_tx([self._unsent("OID-MERGED")])
+
+        self.assertEqual((self.BOOK_ID, OrderState.OPEN), (self._exchange_id("OID-MERGED"), self._state("OID-MERGED")))
+        self.assertEqual(Decimal("10"), self._order("OID-MERGED").amount)
+        self.assertEqual([], self.events[MarketEvent.OrderFilled].event_log)
+        self.assertEqual([], self._event_ids(MarketEvent.OrderFailure))
+        self.assertTrue(self._logged(
+            logging.WARNING, f"Beezee order OID-MERGED: book order {self.BOOK_ID} at its price holds"
+        ))
+        self.assertTrue(self._logged(logging.WARNING, "it was merged with another order of this account"))
+
     async def test_book_order_matches_only_one_of_two_identical_orders(self):
         self._book_order(self.BOOK_ID, "10000000")
         # A book order an adopted resting order already claims is no match either.

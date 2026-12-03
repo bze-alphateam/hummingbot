@@ -56,6 +56,8 @@ class BeezeeOrderBatcher:
         self._cancels: Dict[str, BatchedOrderMessage] = {}
         self._creates: Dict[str, BatchedOrderMessage] = {}
         self._expected: Set[str] = set()
+        # The batch `send` is working on: its messages are out of the queues but not settled yet.
+        self._sending: List[BatchedOrderMessage] = []
         self._explicit = False
         self._flush_everything = False
         self._window_task: Optional[asyncio.Task] = None
@@ -83,6 +85,13 @@ class BeezeeOrderBatcher:
             # The same order's message is already waiting: one message, one outcome.
             item = queued
         return await asyncio.shield(item.result)
+
+    def has_cancel(self, client_order_id: str) -> bool:
+        """Whether a cancel of the order waits for its tx or is in the batch being sent. Batches go out one after the
+        other with their cancels first, so the cancel runs before any create submitted after it."""
+        return client_order_id in self._cancels or any(
+            item.is_cancel and item.client_order_id == client_order_id for item in self._sending
+        )
 
     def withdraw_create(self, client_order_id: str) -> bool:
         """Takes a create still waiting for its tx out of the queue, failing it with BeezeeCreateWithdrawnError.
@@ -145,6 +154,7 @@ class BeezeeOrderBatcher:
             # Messages arriving while everything is being sent go out right after, in the next tx.
             while self._queued >= self._max_messages or self._flush_everything and self._queued:
                 batch = self._next_batch()
+                self._sending = batch
                 try:
                     await self._send(batch)
                 except asyncio.CancelledError:
@@ -152,6 +162,8 @@ class BeezeeOrderBatcher:
                 except Exception as error:
                     for item in batch:
                         item.reject(error)
+                finally:
+                    self._sending = []
         finally:
             if self._flush_task is asyncio.current_task():
                 self._flush_task = None

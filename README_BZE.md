@@ -1165,8 +1165,8 @@ config of the script.
   Every create and fill entry gets a 24-digit order id before it executes, from one counter, so the k-th distinct id
   among the account's order events of the tx belongs to its k-th create or fill entry (this needs no `msg_index`, so
   it works inside `MsgExec` too). A create's `OrderExecutedEvent`s are its taker fills; it then rests
-  (`OrderSavedEvent`, or `OrderAmendedEvent` when it merged into an order of the same account at that price; the id is
-  the new one and the old id is logged) → `OPEN` / `PARTIALLY_FILLED`, has its rest refunded
+  (`OrderSavedEvent`, or `OrderAmendedEvent` when it merged into an order of the same account at that price, see "One
+  order per side and price") → `OPEN` / `PARTIALLY_FILLED`, has its rest refunded
   (`OrderMessageRefundedEvent`, reason and amount logged at INFO: `no_match`, `unfilled_remainder`,
   `below_min_amount` or `max_fills_reached`, the last when it examined 500 resting orders) → `CANCELED` with its fills,
   or filled in full → `FILLED`. A cancel ends with its `OrderCanceledEvent` (`FILLED` when the fills cover the order).
@@ -1177,11 +1177,25 @@ config of the script.
 - **Maker fills from blocks.** Resting orders are followed through the blocks (RPC `/block_results`, every block once
   in order, missed heights included): an `OrderExecutedEvent` with the account as maker on a resting order is a maker
   fill, an `OrderCanceledEvent` of one with no cancel of the bot pending was made outside the bot (`CANCELED`), and an
-  `OrderAmendedEvent` whose `previous_id` is one of them was a create outside the bot that merged it (`CANCELED`
-  with a warning, balances read again). A taker side is never booked from blocks, so nothing counts twice. When a
+  `OrderAmendedEvent` whose `previous_id` is one of them merged it away (`CANCELED`, balances read again; with a
+  warning when the create came from outside the bot). A taker side is never booked from blocks, so nothing counts twice. When a
   create rests after its block was already read, that block is read once more for maker fills. After a restart,
   missed fills are read back from the last processed block (up to 1000 blocks); beyond that the connector reconciles
   resting orders from the chain and logs a warning. The RPC endpoint must serve `/block_results` for recent heights.
+- **One order per side and price.** Chain v8.3.0 keeps one order per account, market, side and price (`1.5` and
+  `1.500` are one price): a create where the account already rests an order on that side is merged into it, the
+  merged order rests under the create's new id at the back of the level, the old id is gone and the tx emits
+  `OrderAmendedEvent` instead of `OrderSavedEvent`. Hummingbot tracks one order per chain order, so the connector never
+  sends such a create: when an order it tracks (sent or resting, not ended) has the same pair, side and chain price and
+  no cancel of it is pending, the create is refused before signing (`FAILED`, logged as `Beezee order at <price> <side>
+  not sent: order <client id> already rests there and the chain would merge them`). A cancel of that order waiting in
+  the same batch frees the price, since the batch sends its cancels first. Of two creates at one price in one call,
+  the first is sent. Merges still seen are handled as replacements: when one of the bot's creates merged into a
+  tracked order, that order ends `CANCELED` (`merged into order <id> (client order <x>)`); when it merged into an
+  untracked one (e.g. placed from the dapp on the same wallet), a warning gives both amounts and the new order keeps
+  the amount the bot placed: its maker fills are booked until it is `FILLED`, the rest belongs to the merged-in order.
+  Limitation: that merged-in remainder stays on the book under the bot's order id, its fills are not tracked, and
+  cancelling the bot's order cancels the whole merged order, the merged-in part included.
 - **Stale cancels (4008).** A cancel of an order that is already gone (filled, cancelled from the dapp, merged) is
   refused with tradebin code 4008 `order not found`. The connector reads the blocks up to the latest height (so a fill
   that took it is booked) and ends the order `FILLED` or `CANCELED`. In a batch it drops the cancels whose order is no
@@ -1195,8 +1209,9 @@ config of the script.
   an adopted level within `order_refresh_tolerance_pct` and replaces it otherwise, like its own orders, so a restart
   leaves one set of orders, never two. Orders still waiting for their chain id (killed right after the create tx) are
   adopted too. An order stopped before its create tx was even sent has no tx and no id: on the first update it takes
-  an unclaimed order of this account on the book with its side, price and amount (or a smaller remaining amount, the
-  difference booked as one fill), else it is failed with a warning and the strategy places a new one. Fills that
+  an unclaimed order of this account on the book with its side and price (one with its exact amount first; a smaller
+  remaining amount books the difference as one fill, a bigger one is logged as merged with another order of the
+  account), else it is failed with a warning and the strategy places a new one. Fills that
   happened while the bot was down are still read back and close or shrink the adopted order.
   An order on a pair the new config no longer trades is cancelled, logged at INFO. `max_order_age` counts from the
   restart for an adopted order. The adoption lives in the strategy base, so every strategy built on it gets it (tested

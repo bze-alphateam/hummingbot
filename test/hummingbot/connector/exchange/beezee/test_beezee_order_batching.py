@@ -531,6 +531,115 @@ class BeezeeOrderBatchingTests(BeezeeBatchingTestCase):
         await self._run_until(lambda: "OID-OLD" in self._event_ids(MarketEvent.OrderCancelled), "not cancelled")
         self.assertEqual(["OID-OLD"], self._event_ids(MarketEvent.OrderCancelled))
 
+    # --- one order per side and price ---
+
+    async def test_a_second_buy_at_the_same_chain_price_is_refused_and_never_sent(self):
+        first = self.exchange.buy("BZE-USDC", Decimal("10"), OrderType.LIMIT, Decimal("0.0003"))
+        await self._settle()
+        # Another display form of the same price: the chain normalises both to one price and would merge the orders.
+        second = self.exchange.buy("BZE-USDC", Decimal("11"), OrderType.LIMIT, Decimal("0.000300000"))
+        # The other side at that price is a separate order.
+        ask = self.exchange.sell("BZE-USDC", Decimal("12"), OrderType.LIMIT, Decimal("0.0003"))
+        await self._settle()
+        self.windows[0].set_result(None)
+        await self._settle()
+
+        self.assertEqual([["create", "create"]], [sent.kinds for _, sent in self.node.landed])
+        self.assertEqual(
+            [("buy", "10000000"), ("sell", "12000000")],
+            [(message.order_type, message.amount) for message in self.node.landed[0][1].messages],
+        )
+        self.assertEqual([second], list(self._failure_messages()))
+        self.assertIn(
+            f"buy not sent: order {first} already rests there and the chain would merge them",
+            self._failure_messages()[second],
+        )
+        await self._run_until(lambda: len(self._exchange_id(first) or "") == 24, "not rested")
+        self._assert_rests_as_sent(first)
+        self._assert_rests_as_sent(ask)
+
+        # Resting with its chain id, the first order still holds the price.
+        third = self.exchange.buy("BZE-USDC", Decimal("13"), OrderType.LIMIT, Decimal("0.0003"))
+        await self._settle()
+
+        self.assertEqual(1, len(self.node.landed))
+        self.assertIn(third, self._failure_messages())
+        self.assertEqual(OrderState.OPEN, self._state(first))
+
+    async def test_two_creates_at_one_price_in_one_explicit_batch_send_only_the_first(self):
+        created = self.exchange.batch_order_create([
+            self._limit_order("BZE-USDC", True, "10", "0.0003"), self._limit_order("BZE-USDC", True, "11", "0.0003"),
+        ])
+        await self._settle()
+
+        self.assertEqual([["create"]], [sent.kinds for _, sent in self.node.landed])
+        self.assertEqual(1, len(self._failure_messages()))
+        sent_id = next(order.client_order_id for order in created if order.client_order_id not in self._failure_messages())
+        await self._run_until(lambda: len(self._exchange_id(sent_id) or "") == 24, "not rested")
+        self._assert_rests_as_sent(sent_id)
+
+    async def test_a_create_at_the_price_of_an_order_whose_cancel_is_in_the_same_batch_is_sent(self):
+        await self._restore_resting([self._resting("OID-OLD", "BZE-USDC", "000000000000000006810012", "12000000", "0.0006")])
+
+        self.exchange.cancel("BZE-USDC", "OID-OLD")
+        await self._settle()
+        replacement = self.exchange.sell("BZE-USDC", Decimal("13"), OrderType.LIMIT, Decimal("0.0006"))
+        await self._settle()
+        self.windows[0].set_result(None)
+        await self._settle()
+
+        self.assertEqual({}, self._failure_messages())
+        self.assertEqual([["cancel", "create"]], [sent.kinds for _, sent in self.node.landed])
+        await self._run_until(lambda: "OID-OLD" in self._event_ids(MarketEvent.OrderCancelled), "not cancelled")
+        await self._run_until(lambda: len(self._exchange_id(replacement) or "") == 24, "not rested")
+        self._assert_rests_as_sent(replacement)
+
+    async def test_a_create_at_the_price_of_an_order_whose_cancel_tx_is_not_settled_yet_is_sent(self):
+        await self._restore_resting([self._resting("OID-OLD", "BZE-USDC", "000000000000000006810013", "12000000", "0.0006")])
+        # The cancel tx is broadcast, but its result cannot be read yet.
+        self.node.block_gate = asyncio.get_event_loop().create_future()
+        self.exchange.cancel("BZE-USDC", "OID-OLD")
+        await self._settle()
+        self.windows[0].set_result(None)
+        await self._settle()
+        self.assertEqual([["cancel"]], [sent.kinds for _, sent in self.node.landed])
+
+        replacement = self.exchange.sell("BZE-USDC", Decimal("13"), OrderType.LIMIT, Decimal("0.0006"))
+        await self._settle()
+        self.windows[1].set_result(None)
+        await self._settle()
+
+        self.assertEqual({}, self._failure_messages())
+        self.assertEqual([["cancel"], ["create"]], [sent.kinds for _, sent in self.node.landed])
+        self.node.block_gate.set_result(None)
+        await self._run_until(lambda: "OID-OLD" in self._event_ids(MarketEvent.OrderCancelled), "not cancelled")
+        await self._run_until(lambda: len(self._exchange_id(replacement) or "") == 24, "not rested")
+        self._assert_rests_as_sent(replacement)
+
+    async def test_a_create_at_the_price_of_an_order_whose_cancel_batch_is_being_sent_is_sent(self):
+        await self._restore_resting([self._resting("OID-OLD", "BZE-USDC", "000000000000000006810014", "12000000", "0.0006")])
+        # The batch with the cancel is taken from the queue and waits in its simulation.
+        self.node.simulate_gate = asyncio.get_event_loop().create_future()
+        self.exchange.cancel("BZE-USDC", "OID-OLD")
+        await self._settle()
+        self.windows[0].set_result(None)
+        await self._settle()
+        self.assertEqual((1, []), (len(self.node.simulated), self.node.landed))
+
+        replacement = self.exchange.sell("BZE-USDC", Decimal("13"), OrderType.LIMIT, Decimal("0.0006"))
+        await self._settle()
+        self.assertEqual({}, self._failure_messages())
+
+        self.node.simulate_gate.set_result(None)
+        await self._settle()
+
+        # The create waited for the batch being sent and went out right after it, in the next tx.
+        self.assertEqual([["cancel"], ["create"]], [sent.kinds for _, sent in self.node.landed])
+        self.assertEqual({}, self._failure_messages())
+        await self._run_until(lambda: "OID-OLD" in self._event_ids(MarketEvent.OrderCancelled), "not cancelled")
+        await self._run_until(lambda: len(self._exchange_id(replacement) or "") == 24, "not rested")
+        self._assert_rests_as_sent(replacement)
+
     async def test_orders_an_explicit_batch_never_submits_do_not_hold_back_its_tx(self):
         resting = self._resting("OID-OLD", "BZE-USDC", "000000000000000006810010", "12000000", "0.0006")
         unsaved = InFlightOrder(
@@ -683,7 +792,10 @@ class BeezeeOrderBatchingTests(BeezeeBatchingTestCase):
 
     async def test_cancel_all_at_stop_with_creates_in_the_window_sends_nothing(self):
         # The strategy stop: cancel_all while the refresh's creates still wait for their window.
-        orders = [self.exchange.buy("BZE-USDC", Decimal(10 + index), OrderType.LIMIT, Decimal("0.0003")) for index in range(4)]
+        orders = [
+            self.exchange.buy("BZE-USDC", Decimal(10 + index), OrderType.LIMIT, Decimal("0.0003") - Decimal(index) / 100000)
+            for index in range(4)
+        ]
         await self._settle()
 
         results = await self.exchange.cancel_all(timeout_seconds=1)
@@ -987,7 +1099,8 @@ class BeezeeMaxMessagesPerTxTests(BeezeeBatchingTestCase):
 
     async def test_single_calls_filling_a_tx_send_it_without_waiting_for_the_window(self):
         orders = [
-            self.exchange.buy("BZE-USDC", Decimal(10 + index), OrderType.LIMIT, Decimal("0.0003")) for index in range(4)
+            self.exchange.buy("BZE-USDC", Decimal(10 + index), OrderType.LIMIT, Decimal("0.0003") - Decimal(index) / 100000)
+            for index in range(4)
         ]
         await self._settle()
 

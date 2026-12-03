@@ -513,7 +513,8 @@ class BeezeeOrderTrackingTests(BeezeeChainTestCase):
             ("OID-SELL", Decimal("20"), Decimal("0.0003"), MAKER_FEE, f"{oid(6820002)}-{oid(6820001)}-maker"),
         ]), sorted(self._fill_log()))
 
-    async def test_create_merged_into_an_order_of_the_account_rests_under_the_new_id(self):
+    async def test_create_merged_into_an_untracked_order_keeps_its_own_amount_and_books_fills_up_to_it(self):
+        # Order 6820030 (sell 1200 @ 0.0005) was placed from the dapp on the same wallet: the create merges into it.
         tx_hash = "12" * 32
         self._mock_broadcast(tx_hash)
         self._mock_tx(tx_hash, tx(tx_hash, H, [
@@ -526,7 +527,57 @@ class BeezeeOrderTrackingTests(BeezeeChainTestCase):
         await self._run_until(lambda: self._exchange_id(order_id) == oid(6820031), "the order did not take the new id")
         await self._run_until(lambda: self._state(order_id) == OrderState.OPEN, "the order is not open")
 
-        self.assertTrue(self._logged(logging.INFO, f"was merged with order {oid(6820030)} of this account"))
+        self.assertTrue(self._logged(
+            logging.WARNING, f"was merged with order {oid(6820030)} of this account, which the bot does not track"
+        ))
+        self.assertEqual(Decimal("1200"), self._order(order_id).amount)
+
+        # Other accounts take 1000, then 900, then 300 of the merged order (2400): the bot's 1200 fill first.
+        self._set_height(H + 3)
+        self._mock_blocks({
+            H + 1: block_results(H + 1, [executed(oid(6820031), oid(6830001), "sell", "1000000000", "0.0005", maker=ADDRESS,
+                                                  taker=OTHER_ADDRESS)]),
+            H + 2: block_results(H + 2, [executed(oid(6820031), oid(6830002), "sell", "900000000", "0.0005", maker=ADDRESS,
+                                                  taker=OTHER_ADDRESS)]),
+            H + 3: block_results(H + 3, [executed(oid(6820031), oid(6830003), "sell", "300000000", "0.0005", maker=ADDRESS,
+                                                  taker=OTHER_ADDRESS)]),
+        })
+        await self._status_update()
+        await self._run_until(lambda: order_id in self._event_ids(MarketEvent.SellOrderCompleted), "the order did not fill")
+        await self._drain()
+
+        self.assertEqual([
+            (order_id, Decimal("1000"), Decimal("0.0005"), MAKER_FEE, f"{oid(6830001)}-{oid(6820031)}-maker"),
+            (order_id, Decimal("200"), Decimal("0.0005"), [], f"{oid(6830002)}-{oid(6820031)}-maker"),
+        ], self._fill_log())
+        self.assertEqual(Decimal("1200"), self._tracked(order_id).executed_amount_base)
+
+    async def test_create_merged_into_a_tracked_order_closes_that_order(self):
+        # A resting buy of the bot, and a create at its price whose tx merged it (e.g. sent before a restart).
+        new = self._new_order("OID-NEW", TradeType.BUY, "5", "0.0003", RESTED_TX)
+        self._restore([self._resting_buy(), new], {"last_processed_height": H, "cancels": {}, "creates": {
+            "OID-NEW": self._pending("OID-NEW", RESTED_TX, 0),
+        }})
+        self._mock_tx(RESTED_TX, tx(RESTED_TX, H + 1, [
+            amended(oid(6820040), oid(6810887), "buy", "0.0003", "5000000", "15000000"),
+        ]))
+        self._set_height(H + 1)
+        # The blocks hold nothing about it: the tx result alone closes the merged order.
+        self._mock_blocks({H + 1: block_results(H + 1)})
+        # A book read before the tx was settled still lists the old order.
+        self._mock_user_orders(BZE_USDC, [oid(6810887), oid(6820040)], repeat=True)
+
+        await self._status_update()
+        await self._run_until(lambda: "OID-REST" in self._event_ids(MarketEvent.OrderCancelled), "the merged order was not closed")
+        await self._run_until(lambda: self._state("OID-NEW") == OrderState.OPEN, "the new order is not open")
+
+        self.assertEqual(oid(6820040), self._exchange_id("OID-NEW"))
+        self.assertEqual(OrderState.CANCELED, self._tracked("OID-REST").current_state)
+        self.assertEqual(["OID-REST"], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertTrue(self._logged(
+            logging.INFO, f"Beezee order OID-REST ({oid(6810887)}) merged into order {oid(6820040)} (client order OID-NEW)"
+        ))
+        self.assertEqual([], self._fill_log())
 
     async def test_a_tx_with_fewer_order_ids_than_creates_settles_the_rest_from_the_book(self):
         orders = [
@@ -796,7 +847,7 @@ class BeezeeOrderTrackingTests(BeezeeChainTestCase):
         ))
         self.assertEqual([], self._fill_log())
 
-    async def test_merge_by_a_create_of_the_bot_does_not_close_the_merged_order_from_the_blocks(self):
+    async def test_merge_by_a_create_of_the_bot_closes_the_merged_order_from_the_blocks(self):
         await self._resting_at(H + 2, self._resting_buy(), self._resting_buy("OID-NEW", oid(6830001)))
         self._set_height(H + 3)
         self._mock_blocks({H + 3: block_results(H + 3, [
@@ -804,11 +855,14 @@ class BeezeeOrderTrackingTests(BeezeeChainTestCase):
         ])})
 
         await self._status_update()
+        await self._run_until(lambda: "OID-REST" in self._event_ids(MarketEvent.OrderCancelled), "the merged order stayed open")
         await self._drain()
 
         self.assertEqual([H + 3], self._requested_heights())
-        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
-        self.assertEqual(OrderState.OPEN, self._state("OID-REST"))
+        self.assertEqual(["OID-REST"], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertEqual(OrderState.OPEN, self._state("OID-NEW"))
+        self.assertTrue(self._logged(logging.INFO, f"merged into order {oid(6830001)} (client order OID-NEW)"))
+        self.assertFalse(self._logged(logging.WARNING, "by a create outside the bot"))
 
     async def test_create_settled_after_its_block_was_read_reads_it_again_for_a_maker_fill(self):
         tx_readable = asyncio.Event()

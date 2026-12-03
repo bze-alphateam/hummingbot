@@ -213,8 +213,8 @@ tx increase in message order.
 - After a broadcast the connector polls `GET /cosmos/tx/v1beta1/txs/{hash}` (1 s, 2 s, 3 s, then every 3 s, at most
   60 s), once per tx. Only the node's "not found" answer counts toward the 60 s; a failed request is retried on the
   next status poll without failing anything. A cancel tx not found in time leaves the order open. A create tx not
-  found in time takes an order of the account on the book with the same market, side, amount and price that no
-  tracked order claims, else it fails.
+  found in time takes an order of the account on the book with the same market, side and price that no tracked order
+  claims (the account has one order per side and price; one with the same amount is preferred), else it fails.
 - The tx result settles all of its messages. The k-th distinct id among the account's order events (as taker:
   `OrderExecutedEvent.order_id`, `OrderSavedEvent`, `OrderAmendedEvent.id`, `OrderMessageRefundedEvent`) belongs to
   the k-th create or fill entry of the account. Its `OrderExecutedEvent`s are its taker fills; then it rests
@@ -225,8 +225,12 @@ tx increase in message order.
 - Every block (websocket `NewBlock`, with the status poll as fallback) is read once in order, missed heights included,
   for the resting orders: an `OrderExecutedEvent` whose `id` is one of them is a maker fill, an `OrderCanceledEvent` of
   one with no cancel of the bot pending was made outside the bot, and an `OrderAmendedEvent` whose `previous_id` is one
-  of them was a create outside the bot that merged it (`CANCELED`). When a create rests after the block of its tx was
-  read, that block is read again for maker fills.
+  of them merged it away (`CANCELED`). When a create rests after the block of its tx was read, that block is read
+  again for maker fills.
+- One order per side and price (chain v8.3.0): a create at a chain price where a tracked, not-ended order of the same
+  pair and side rests or is on its way, with no cancel of it pending, is refused before signing (`FAILED`), since the
+  chain would merge the two. A create of the bot merged into a tracked order closes that order (`CANCELED`); merged
+  into an untracked one, it keeps the amount the bot placed, and maker fills beyond it are not booked.
 - A cancel refused with tradebin 4008 (`order not found`) names an order already gone: the blocks are read up to the
   latest height, then the order ends `FILLED` or `CANCELED`. In a batch, the other messages are sent again in one tx.
 - A block that fails to load 3 times in a row (pruned or refused by the node) is skipped with a warning; resting
