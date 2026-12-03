@@ -252,6 +252,8 @@ class BeezeeExchange(ExchangePyBase):
         self._fills_counted_through: Dict[str, int] = {}
         self._block_read_failures: Dict[int, int] = {}
         self._last_status_log_timestamp = 0.0
+        # Creates that passed the one-order-per-price guard and went to the batcher (see `_place_order`).
+        self._submitted_creates: Set[str] = set()
         # Orders asked to cancel while their create tx was on its way: cancelled once the chain gives them an id.
         self._cancel_requested: Set[str] = set()
         self._deferred_cancel_tasks: Dict[str, asyncio.Task] = {}
@@ -1148,15 +1150,69 @@ class BeezeeExchange(ExchangePyBase):
         if amount < minimum_amount:
             raise ValueError(f"Beezee minimum size at price {price} is {minimum_amount} {market.base.symbol}.")
         side = CONSTANTS.SIDE_BUY if trade_type is TradeType.BUY else CONSTANTS.SIDE_SELL
+        message = data_source.create_order_message(market=market, order_type=side, amount=amount, price=price)
+        # From the guard to the submit nothing awaits, so of two creates at one price exactly one is sent.
+        resting = self._own_order_at_price(order_id, trading_pair, trade_type, Decimal(chain_price), market)
+        if resting is not None:
+            refusal = (
+                f"Beezee order at {price} {side} not sent: order {resting.client_order_id} already rests there and the "
+                f"chain would merge them"
+            )
+            # Raised, the order ends FAILED with this reason; logged too, as the generic submit error hides it.
+            self.logger().warning(f"{refusal}. client_order_id={order_id}")
+            raise ValueError(refusal)
+        self._submitted_creates.add(order_id)
         # The tx hash stays the order's exchange id until the chain saves the order and gives it an id.
         tx_hash = await self._order_batcher.submit(BatchedOrderMessage(
             client_order_id=order_id,
             is_cancel=False,
-            message=data_source.create_order_message(market=market, order_type=side, amount=amount, price=price),
+            message=message,
             market=market,
             memo=f"hbot:{order_id}",
         ))
         return tx_hash, self.current_timestamp
+
+    # === One order per side and price ===
+    #
+    # Chain v8.3.0 keeps one order per owner, market, side and price: a create at a price where the account already
+    # rests an order on that side is merged into it (OrderAmendedEvent), and the merged order rests under the create's
+    # new id while the old id is gone. A tracked order maps to one chain order, so the connector never sends such a
+    # create, and treats any merge it sees as the end of the merged-away order.
+
+    def _own_order_at_price(
+        self, client_order_id: str, trading_pair: str, trade_type: TradeType, chain_price: Decimal, market: BeezeeMarket
+    ) -> Optional[InFlightOrder]:
+        """A tracked order of this connector the create would merge into: same pair, side and chain price, not ended,
+        already sent or resting (an order whose create has not passed this guard yet does not count, so of two creates
+        at one price the first one is sent), and with no cancel of it pending. A cancel waiting in the batcher runs
+        before the create, so the price is free by then."""
+        active = self._order_tracker.active_orders
+        self._submitted_creates.intersection_update(active)
+        for order in active.values():
+            other_id = order.client_order_id
+            placed = (
+                order.exchange_order_id or other_id in self._submitted_creates or other_id in self._restored_without_tx
+            )
+            if (
+                not placed
+                or other_id == client_order_id
+                or order.trading_pair != trading_pair
+                or order.trade_type != trade_type
+                or order.is_done
+                or other_id in self._pending_swaps
+                or self._is_fill(other_id)
+                or other_id in self._pending_cancels
+                or self._order_batcher.has_cancel(other_id)
+            ):
+                continue
+            if Decimal(display_price_to_chain(order.price, market)) == chain_price:
+                return order
+        return None
+
+    @staticmethod
+    def _is_closed(order: InFlightOrder) -> bool:
+        # Not `is_done`: that is already true once the fills cover the order, before it is set FILLED.
+        return order.current_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED)
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
         if self._signer is None:
@@ -1390,7 +1446,7 @@ class BeezeeExchange(ExchangePyBase):
                     f"Beezee cancel of order {item.client_order_id} refused: the order is no longer on the book, but the "
                     f"blocks could not be read to book its fills. Leaving it as it is for now."
                 )
-            elif order is not None and not order.is_done:
+            elif order is not None and not self._is_closed(order):
                 state = self._off_book_state(order)
                 self.logger().info(
                     f"Beezee cancel of order {item.client_order_id} refused: order {order.exchange_order_id} is no longer "
@@ -1877,8 +1933,13 @@ class BeezeeExchange(ExchangePyBase):
                 # Settled meanwhile, e.g. filled in full by a block just read.
                 continue
             order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-            if order is None or order.is_done:
+            if order is None or self._is_closed(order):
                 self._pending_cancels.pop(message.client_order_id, None)
+                continue
+            if order.executed_amount_base >= order.amount:
+                # Its fills, read meanwhile, cover it: nothing was left to cancel.
+                self._pending_cancels.pop(message.client_order_id, None)
+                self._update_order_state(order, OrderState.FILLED)
                 continue
             if order_gone and not await self._is_on_book(order):
                 self._pending_cancels.pop(message.client_order_id, None)
@@ -1984,10 +2045,7 @@ class BeezeeExchange(ExchangePyBase):
         # A fill entry never rests.
         rests = outcome.rests and not message.fill_group
         if rests and outcome.amended is not None:
-            self.logger().info(
-                f"Beezee order {message.client_order_id} was merged with order {outcome.amended.get('previous_id')} of "
-                f"this account at the same price: it rests as order {outcome.order_id}."
-            )
+            self._on_own_merge(order, market, outcome.amended)
         state = self._open_state(order) if rests else self._off_book_state(order)
         self.logger().info(
             f"Beezee {kind} {message.client_order_id} settled in tx {message.tx_hash} at height {height}. "
@@ -1995,6 +2053,39 @@ class BeezeeExchange(ExchangePyBase):
         )
         self._update_order_state(order, state)
         return rests
+
+    def _on_own_merge(self, order: InFlightOrder, market: BeezeeMarket, amended: TradebinEvent):
+        """The order's create was merged into an order the account already rested at its price (OrderAmendedEvent): it
+        rests under its own new id, and the order `previous_id` no longer exists. A tracked one ends CANCELED; an
+        untracked one (e.g. placed from the dapp) leaves its amount in the new order, which still counts only the amount
+        the bot placed: its maker fills are booked until it is FILLED, the rest belongs to the merged-in order."""
+        previous_id = amended.get("previous_id")
+        merged = self._tracked_resting_order(previous_id, exclude=order.client_order_id)
+        if merged is not None:
+            if not self._is_closed(merged):
+                self.logger().info(
+                    f"Beezee order {merged.client_order_id} ({previous_id}) merged into order {amended.get('id')} "
+                    f"(client order {order.client_order_id}). Closing it as cancelled."
+                )
+                self._settle_resting_order(merged.client_order_id, ended=True)
+            self._refresh_balances_soon()
+            return
+        total = chain_amount_to_display(amended.get("amount"), market.base)
+        added = chain_amount_to_display(amended.get("added_amount"), market.base)
+        self.logger().warning(
+            f"Beezee order {order.client_order_id} was merged with order {previous_id} of this account, which the bot "
+            f"does not track (e.g. placed from the dapp): order {amended.get('id')} rests with {total} "
+            f"{market.base.symbol}, of which {added} came from this create (the bot placed {order.amount}). Only "
+            f"{order.amount} is tracked; fills beyond it belong to the merged-in order and are not booked."
+        )
+
+    def _tracked_resting_order(self, exchange_order_id: str, exclude: Optional[str] = None) -> Optional[InFlightOrder]:
+        if len(exchange_order_id or "") != CONSTANTS.ORDER_ID_LENGTH:
+            return None
+        return next((
+            order for order in self._order_tracker.all_fillable_orders.values()
+            if order.exchange_order_id == exchange_order_id and order.client_order_id != exclude
+        ), None)
 
     async def _settle_unmapped_create(self, message: PendingOrderTx, height: int):
         """A create or fill entry whose tx holds no order id for it (should not happen on chain v8.3.0: a refused
@@ -2013,7 +2104,7 @@ class BeezeeExchange(ExchangePyBase):
         if self._pending_cancels.get(message.client_order_id) is not message:
             return
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-        if order is None or order.is_done:
+        if order is None or self._is_closed(order):
             self._pending_cancels.pop(message.client_order_id, None)
             return
         canceled = any(
@@ -2168,29 +2259,43 @@ class BeezeeExchange(ExchangePyBase):
                 ):
                     ended.add(resting_order.client_order_id)
             elif event.type == CONSTANTS.ORDER_AMENDED_EVENT:
+                # The order `previous_id` no longer exists, whoever merged it.
                 resting_order = resting.get(event.get("previous_id"))
                 if (
                     resting_order is None
+                    or self._is_closed(resting_order)
+                    or resting_order.client_order_id in ended
                     or market_ids.get(resting_order.trading_pair) != event.get("market_id")
-                    or self._is_own_merge(event, resting, markets, market_ids)
                 ):
                     continue
-                self.logger().warning(
-                    f"Beezee order {resting_order.client_order_id} ({event.get('previous_id')}) was merged into order "
-                    f"{event.get('id')} by a create outside the bot at height {height}. Closing it as cancelled."
-                )
+                merged_into = resting.get(event.get("id"))
+                if merged_into is not None:
+                    self.logger().info(
+                        f"Beezee order {resting_order.client_order_id} ({event.get('previous_id')}) merged into order "
+                        f"{event.get('id')} (client order {merged_into.client_order_id}) at height {height}. Closing it "
+                        f"as cancelled."
+                    )
+                elif self._is_pending_own_create(event, markets, market_ids):
+                    self.logger().info(
+                        f"Beezee order {resting_order.client_order_id} ({event.get('previous_id')}) merged into order "
+                        f"{event.get('id')} by a create of the bot whose tx is not settled yet, at height {height}. "
+                        f"Closing it as cancelled."
+                    )
+                else:
+                    self.logger().warning(
+                        f"Beezee order {resting_order.client_order_id} ({event.get('previous_id')}) was merged into order "
+                        f"{event.get('id')} by a create outside the bot at height {height}. Closing it as cancelled."
+                    )
                 ended.add(resting_order.client_order_id)
                 self._refresh_balances_soon()
         for client_order_id in filled | ended:
             self._settle_resting_order(client_order_id, ended=client_order_id in ended)
 
-    def _is_own_merge(
-        self, event: TradebinEvent, resting: Dict[str, InFlightOrder], markets: Dict[str, BeezeeMarket], market_ids: Dict[str, str]
+    def _is_pending_own_create(
+        self, event: TradebinEvent, markets: Dict[str, BeezeeMarket], market_ids: Dict[str, str]
     ) -> bool:
-        """Whether an OrderAmendedEvent comes from a create of the bot: its new order is tracked, or a create whose tx
-        was not read yet has its market, side and price (the block is read again once that tx is settled)."""
-        if event.get("id") in resting:
-            return True
+        """Whether an OrderAmendedEvent may come from a create of the bot whose tx was not read yet: one has its
+        market, side and price. It only changes the log line: the merged-away order ends either way."""
         market = markets.get(event.get("market_id"))
         if market is None:
             return False
@@ -2209,7 +2314,7 @@ class BeezeeExchange(ExchangePyBase):
     def _settle_resting_order(self, client_order_id: str, ended: bool):
         order = self._order_tracker.fetch_order(client_order_id)
         # Not `is_done`: that is already true once the fills cover the order, and then it still has to end FILLED here.
-        if order is None or order.current_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED):
+        if order is None or self._is_closed(order):
             return
         if order.executed_amount_base >= order.amount:
             self._pending_cancels.pop(client_order_id, None)
@@ -2228,6 +2333,12 @@ class BeezeeExchange(ExchangePyBase):
         if height <= self._fills_counted_through.get(order.client_order_id, -1):
             return
         amount = chain_amount_to_display(event.get("amount"), market.base)
+        if not is_taker:
+            # A resting order is booked up to the amount the bot placed: when a create was merged with an untracked
+            # order of the account, the rest of the chain order is that order's.
+            amount = min(amount, order.amount - order.executed_amount_base)
+            if amount <= Decimal("0"):
+                return
         price = chain_price_to_display(event.get("price"), market)
         self._order_tracker.process_trade_update(
             TradeUpdate(
@@ -2278,8 +2389,8 @@ class BeezeeExchange(ExchangePyBase):
 
     async def _settle_create_from_book(self, message: PendingOrderTx, reason: str, height: Optional[int] = None):
         """Settles a create whose outcome cannot be read from its tx: it rests if the book holds an order of ours with
-        its market, side and price and its amount or less that no tracked order claims (the difference is booked as
-        one fill), else it fails."""
+        its market, side and price that no tracked order claims (see `_unclaimed_order_on_book`; a smaller remaining
+        amount is booked as one fill), else it fails."""
         if message.fill_group:
             # A fill never rests, so the book cannot tell its outcome.
             await self._finish_create_without_outcome(message, reason)
@@ -2289,7 +2400,7 @@ class BeezeeExchange(ExchangePyBase):
             self._pending_creates.pop(message.client_order_id, None)
             return
         # Read before the create leaves the pending map: a failed read keeps it for the next lookup.
-        order_id, remaining = await self._unclaimed_order_on_book(order, partly_filled=True)
+        order_id, remaining = await self._unclaimed_order_on_book(order)
         self._pending_creates.pop(message.client_order_id, None)
         if order_id is None:
             await self._finish_create_without_outcome(message, reason)
@@ -2300,16 +2411,17 @@ class BeezeeExchange(ExchangePyBase):
         )
         await self._take_book_order(order, order_id, remaining, height)
 
-    async def _unclaimed_order_on_book(
-        self, order: InFlightOrder, partly_filled: bool = False
-    ) -> Tuple[Optional[str], Decimal]:
-        """An order of ours on the book with the order's side, price and amount that no tracked order claims, and its
-        remaining amount. With `partly_filled`, a smaller remaining amount matches too when no full one is found."""
+    async def _unclaimed_order_on_book(self, order: InFlightOrder) -> Tuple[Optional[str], Decimal]:
+        """An order of ours on the book with the order's side and price that no tracked order claims, and its remaining
+        amount. The chain keeps one order per account, side and price, so the amount need not match: a remaining amount
+        below the order's is a missed fill, one above it means the order was merged with another order of the account
+        (logged). One with exactly the order's amount is preferred, as orders placed before chain v8.3.0 may still rest
+        separately at one price."""
         data_source = self._build_data_source()
         market = await data_source.get_market_by_trading_pair(order.trading_pair)
         side = self._side(order.trade_type)
         claimed = {tracked.exchange_order_id for tracked in self._order_tracker.all_fillable_orders.values()}
-        partial: Tuple[Optional[str], Decimal] = (None, Decimal("0"))
+        found: Tuple[Optional[str], Decimal] = (None, Decimal("0"))
         for open_order in await data_source.get_user_market_orders(market.market_id):
             order_id = open_order.get("id")
             if order_id in claimed or open_order.get("order_type", side) != side:
@@ -2320,15 +2432,21 @@ class BeezeeExchange(ExchangePyBase):
             remaining = chain_amount_to_display(chain_order["amount"], market.base)
             if remaining == order.amount:
                 return order_id, remaining
-            if partly_filled and Decimal("0") < remaining < order.amount and partial[0] is None:
-                partial = (order_id, remaining)
-        return partial
+            if found[0] is None and remaining > Decimal("0"):
+                found = (order_id, remaining)
+        if found[0] is not None and found[1] > order.amount:
+            self.logger().warning(
+                f"Beezee order {order.client_order_id}: book order {found[0]} at its price holds {found[1]} "
+                f"{market.base.symbol}, more than its {order.amount}: it was merged with another order of this account. "
+                f"Taking it as this order; only {order.amount} is tracked."
+            )
+        return found
 
     async def _resolve_restored_without_tx(self, height: int):
         """A restored order that has neither a tx nor an order id rests if the book holds an unclaimed order of ours
-        with its side and price and its amount or less (the difference is booked as one fill), else it fails. It stays
-        pending while a sent create of the same pair, side, price and amount is unsettled, since that create may own
-        the book order, and until a book read succeeds."""
+        with its side and price (a smaller remaining amount is booked as one fill), else it fails. It stays pending while
+        a sent create of the same pair, side and price is unsettled, since that create may own the book order, and until
+        a book read succeeds."""
         for client_order_id in list(self._restored_without_tx):
             order = self._order_tracker.fetch_tracked_order(client_order_id)
             if order is None or order.exchange_order_id:
@@ -2345,7 +2463,7 @@ class BeezeeExchange(ExchangePyBase):
                 continue
             if any(self._is_same_order(order, message) for message in self._pending_creates.values()):
                 continue
-            order_id, remaining = await self._unclaimed_order_on_book(order, partly_filled=True)
+            order_id, remaining = await self._unclaimed_order_on_book(order)
             self._restored_without_tx.discard(client_order_id)
             if order_id is None:
                 self.logger().warning(
@@ -2391,15 +2509,19 @@ class BeezeeExchange(ExchangePyBase):
         self._update_order_state(order, self._open_state(order))
 
     def _is_same_order(self, order: InFlightOrder, message: PendingOrderTx) -> bool:
+        # Same pair, side and price: a create there may own the book order whatever its amount (one order per price).
         other = self._order_tracker.fetch_tracked_order(message.client_order_id)
-        return other is not None and (other.trading_pair, other.trade_type, other.price, other.amount) == (
-            order.trading_pair, order.trade_type, order.price, order.amount
+        return other is not None and (other.trading_pair, other.trade_type, other.price) == (
+            order.trading_pair, order.trade_type, order.price
         )
 
     async def _finish_cancel_without_outcome(self, message: PendingOrderTx, reason: str):
         self._pending_cancels.pop(message.client_order_id, None)
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-        if order is None or order.is_done:
+        if order is None or self._is_closed(order):
+            return
+        if order.executed_amount_base >= order.amount:
+            self._update_order_state(order, OrderState.FILLED)
             return
         if await self._is_on_book(order):
             self.logger().warning(
