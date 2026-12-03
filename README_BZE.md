@@ -217,8 +217,9 @@ bzed tx feegrant grant "$GRANTER" "$BOT" --spend-limit="$SPEND" --period=86400 -
 `bzed tx feegrant grant` takes the granter as its first argument and ignores `--from`.
 
 **Sizing the limits.** Each bot tx pays its gas limit (the simulated gas times `gas_adjustment`, 1.3 by default, plus
-30,000 for the fee deduction the simulation skips) times the gas price, 0.01 ubze on testnet. A tx with one order is
-about 160,000 gas, i.e. about 0.0016 BZE; a batch with more orders costs more, but much less than one tx per order.
+30,000 for the fee deduction the simulation skips) times the gas price, 0.01 ubze on testnet. A tx with one order has
+a gas limit of about 240,000, i.e. about 0.0024 BZE; a batch with more orders costs more, but much less than one tx per
+order (see "Gas measured on testnet").
 Run the bot for an hour, then read the gas it paid: the beezee scripts print it in `status` (the gas on their spend or
 fees line); for a plain strategy, add up the fees of the wallet's recent txs in the explorer (the wallet is their fee
 payer). Scale that to a day and set `DAILY` to about twice it, and `SPEND` to `DAILY` times the days until the expiry. Both are in ubze (1 BZE = 1,000,000 ubze). A spent limit
@@ -346,10 +347,11 @@ than `ceil(1 / price) × 2` base units, with the price in quote base units per b
 against the lowest bid level. A test loads every `*.yml.example` through the client's `import` path, so a misspelled
 key or an invalid value fails CI.
 
-A refresh cancels the old levels in one batch tx and, once the chain has confirmed those cancels, places the new ones
-in the next (`should_wait_order_cancel_confirmation: true`, upstream's default). With `false`, the cancels and the
-creates share one tx, but the wallet then needs enough free balance for both sets of levels, since the chain only
-releases a cancelled order's funds at the end of the block.
+A refresh cancels the old levels in one batch tx and places the new ones in the next, a block later. That holds with
+`should_wait_order_cancel_confirmation` `true` (upstream's default) and `false` alike: pure market making creates no
+new level while one of its cancelled orders is still active, and a cancel is confirmed only once its tx is read. So
+the book of the bot is empty for about one block per refresh; `order_refresh_tolerance_pct` keeps levels that are
+still close enough and avoids most refreshes.
 
 The pair names are what the connector lists, from the denom labels (see "Denom labels"): BZE/USDC.inj is
 `BZE-USDC.INJ`, with USDC in whole USDC (BZE at about 0.000333), and USDC.n lists as `BZE-USDC.N`. To see every pair
@@ -392,7 +394,7 @@ The kill switch stays off: it is a client setting (`kill_switch_mode` in `conf/c
 
 ## Testnet run
 
-Network facts (October 2026, chain v8.2.0):
+Network facts (December 2026, chain v8.3.0: testnet runs `8.3.0-rc1` since height 4,405,155):
 
 | | |
 |---|---|
@@ -402,6 +404,8 @@ Network facts (October 2026, chain v8.2.0):
 | Minimum gas price | `0.01ubze` (chain param `ValidatorMinGasFee`; 0.001 is rejected as insufficient fees) |
 | Markets | `ibc/9DA252F9…80CC7/factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd`, listed as `LMN-TUSDC`, and `ubze/factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd`, listed as `TBZE-TUSDC` (see "Testnet pair") |
 | Explorer / dex | testnet-explorer.getbze.com / testnet-dex.getbze.com |
+| Tradebin fees | maker 1,000 ubze, taker 100,000 ubze (the same as mainnet) |
+| Tradebin params (v8.3.0) | `priceLevelOwnersWindow` 500, `priceLevelExtraGas` 25,000, `maxFillsPerOrder` 500, `fillOrdersExtraGas` 5,000 (from `https://testnet.getbze.com/bze/tradebin/params`) |
 
 1. **Throwaway wallet.** Create a fresh key that never holds real funds, e.g. `bzed keys add hb-testnet
    --keyring-backend test`, and keep the printed mnemonic. Send it some testnet BZE from a test wallet you already
@@ -428,10 +432,39 @@ Network facts (October 2026, chain v8.2.0):
    In the client: `import beezee_pmm_testnet.yml`, then `start`.
 6. **Watch.** `status` shows the levels, balances and open orders; `history` the fills with their fees. The log
    (`hb/logs/`) shows each `Beezee batch tx … submitted with N messages` and each order's
-   `processed at height … exchange_order_id=…`.
+   `settled in tx … at height … exchange_order_id=…`.
 7. **Stop.** `stop` cancels every open order of the strategy, batched into as few txs as `max_messages_per_tx`
    allows. Afterwards open testnet-dex.getbze.com with the bot's address and check that no order of it is left on
    the book; cancel any leftover there.
+
+**Delegated mode on testnet.** The same steps with account type `delegated_mnemonic` (see "Connecting the bot"). The
+grants of a test granter expire (30 days in the "Grant" example): before a run, check them (see "Check") and renew
+an expired set from the granter with the same one-tx grant. An expired authz grant disappears from the chain and an
+expired feegrant answers `fee-grant not found`, so a renewal is a plain grant, with nothing to revoke first.
+
+**Gas measured on testnet** (v8.3.0, December 2026, connector defaults: `gas_adjustment` 1.3, 30,000 fee deduction).
+The simulated gas follows from the gas limit, `limit = ceil(simulated × 1.3) + 30,000`.
+
+| Tx | Simulated | Gas limit | Gas used |
+|---|---|---|---|
+| one create, rests | 163,528 | 242,587 | 182,319 |
+| one cancel | 66,725 | 116,743 | 85,516 |
+| batch of 4 creates | 553,462 | 749,501 | 572,253 |
+| batch of 25 creates | 3,216,311 | 4,211,205 | 3,235,152 |
+| batch of 16 cancels | 609,261 | 822,040 | 628,052 |
+| `MsgFillOrders`, 10 entries, each filled | 1,278,617 | 1,692,203 | 1,297,448 |
+| fill of 1 entry + `MsgMultiSwap` (arbitrage) | 344,481 | 477,826 | 363,272 |
+| `MsgExec` with 4 creates (delegated mode) | 577,949 | 781,334 | 596,740 |
+| one create crossing an order another account placed earlier in the same block | 164,858 | 244,316 | 198,647 |
+
+Gas used exceeds the simulated gas by 18,791 (the fee deduction the zero-fee simulation skips) in wallet and delegated
+mode alike, so the 30,000 allowance leaves about 11,000 spare. A create that rested in its simulation but crossed an
+order placed earlier in the same block used 15,000 more on top (0.81 of its limit). The largest share of a gas limit
+used in the run was 0.81.
+
+**Before the mainnet upgrade to v8.3.0.** This image needs chain v8.3.0. Stop every bot before the upgrade height:
+on a bot still running a pre-v8.3.0 image, cancel all its open orders first (`stop` does it; check the book in the
+dex app afterwards), then stop it. Once mainnet runs v8.3.0, start the bots on this image with no open orders.
 
 ## Mainnet run
 
@@ -442,9 +475,9 @@ Same steps as the testnet run, with:
   `1.3`. To change the gas price or adjustment, edit `network.gas_price` / `network.gas_adjustment` in
   `conf/connectors/beezee.yml` while the client is stopped.
 - A dedicated wallet holding only the BZE and USDC.inj the bot may trade, plus BZE for gas: every tx pays gas, and every
-  order pays the tradebin fee when it is created (mainnet: 0.1 BZE taker, 0.001 BZE maker). The taker fee applies only
-  when the order crosses an order that already rested on the book from an earlier block; crossing an order placed in
-  the same block or tx costs the maker fee.
+  order pays the tradebin fee when it is created (mainnet: 0.1 BZE taker, 0.001 BZE maker). The taker fee applies when
+  an opposite order rests at the order's price when it runs, also one placed earlier in the same block or the same tx;
+  otherwise the order rests and pays the maker fee.
 - `cp conf/strategies/beezee_pmm_bze_usdc.yml.example hb/conf/strategies/beezee_pmm_bze_usdc.yml`, set `order_amount`,
   then `import beezee_pmm_bze_usdc.yml` and `start`.
 - The book must have a bid and an ask (see "Seeding the book"). Cancel-all check after `stop` in dex.getbze.com.
@@ -642,11 +675,11 @@ On every new block (and at least every `check_interval_seconds`):
    BZE on either side is refused at start (logged, shown in `status`). The arb is sent only when net ≥
    `min_profit_pct` % of what it spends.
 5. **One tx.** `fill_orders_and_swap`: the `MsgFillOrders` first, then the `MsgMultiSwap` with `min_output` = quote −
-   `slippage_pct` %. Both legs spend what the wallet already holds, because the fill only executes at the end of the
-   block: A escrows quote for the asks and sells base it has, B escrows base for the bids and spends quote on the
-   pool. Afterwards the base is back where it was and the profit is in quote.
-6. **Partial fills.** The swap settles in the tx, the fill at the end of the block, where an order it aimed at may
-   already be gone: that part is refunded, so the inventory is off by it (A: short of base, B: long). The script
+   `slippage_pct` %. The fill executes first, inside the tx, and the swap does not follow its refunds, so both legs
+   are sized from what the wallet already holds: A pays quote for the asks and sells base it has, B sells base into
+   the bids and spends quote on the pool. Afterwards the base is back where it was and the profit is in quote.
+6. **Partial fills.** Both settle in the tx, but an order the fill aimed at may already be gone (taken or cancelled
+   in an earlier tx of the block, or since the book was read): that part is refunded, so the inventory is off by it (A: short of base, B: long). The script
    records the imbalance. On the next check, with `rebalance_on_partial: true`, it swaps the amount back on the pool
    if that costs at most `max_rebalance_cost_pct` % of its value (pool fee, impact, a taker fee and gas); otherwise it
    keeps it. Each imbalance gets at most one attempt, whatever the outcome; kept ones stay in `status`.
@@ -1197,7 +1230,8 @@ config of the script.
   Limitation: that merged-in remainder stays on the book under the bot's order id, its fills are not tracked, and
   cancelling the bot's order cancels the whole merged order, the merged-in part included.
 - **Stale cancels (4008).** A cancel of an order that is already gone (filled, cancelled from the dapp, merged) is
-  refused with tradebin code 4008 `order not found`. The connector reads the blocks up to the latest height (so a fill
+  refused with tradebin code 4008 `order not found` (a simulation refusal carries only that text: the node answers
+  HTTP 500 with gRPC code 2 and no codespace, so the connector matches the text). The connector reads the blocks up to the latest height (so a fill
   that took it is booked) and ends the order `FILLED` or `CANCELED`. In a batch it drops the cancels whose order is no
   longer on the book and sends the rest once more in one tx. When the batch passed simulation and its tx then failed
   with 4008 (the order filled in between), the whole tx was reverted: its creates fail, the gone order is settled from
