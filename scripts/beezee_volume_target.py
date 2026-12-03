@@ -97,8 +97,8 @@ def utc_day(timestamp: float) -> str:
 
 
 def trade_key(event: OrderFilledEvent) -> str:
-    """One self-filled trade gives both legs a fill. The connector names them `<height>-<index>-maker` and
-    `<height>-<index>-taker`, so the trade is counted once."""
+    """One self-filled trade gives both legs a fill. The connector names them `<taker order id>-<maker order id>-maker`
+    and `<taker order id>-<maker order id>-taker`, so the trade is counted once."""
     trade_id = event.exchange_trade_id or f"{event.order_id}-{event.timestamp}"
     for suffix in ("-maker", "-taker"):
         if trade_id.endswith(suffix):
@@ -420,8 +420,8 @@ class BeezeeVolumeTarget(StrategyV2Base):
             return
         self._roll_day()
         self._filled_orders.add(event.order_id)
-        # The connector puts each order's tradebin fee on its first fill: the maker fee for both legs of a self-fill,
-        # since the chain charges the taker fee only for crossing an order that rested before the tx.
+        # The connector puts each order's tradebin fee on its first fill. In a self-fill the first leg rests and pays the
+        # maker fee; the second crosses it in the same tx and pays the taker fee (chain v8.3.0 and later).
         fee = sum((fee.amount for fee in event.trade_fee.flat_fees), Decimal("0"))
         if fee > 0:
             self._add_order_fee(event.order_id, fee)

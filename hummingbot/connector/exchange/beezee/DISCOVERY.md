@@ -63,11 +63,10 @@ Derived from chain code:
 ## Order lifecycle findings
 
 - `MsgCreateOrder` does not return an order id.
-- Orders are first queued and then processed in `tradebin` `EndBlock`.
-- Order ids are generated only when an order is actually saved to the book.
-- Since chain v8.2.0 the queue `message_id` is on the tx event (`OrderCreateMessageEvent`, `OrderCancelMessageEvent`) and on
-  every outcome event (`OrderExecutedEvent`, `OrderSavedEvent`, `OrderCanceledEvent`), which links a client order to its
-  Beezee order id exactly (see README "Order tracking").
+- Since chain v8.3.0 creates, fill entries and cancels execute inside their tx (no `EndBlock` queue). Every create and
+  fill entry gets an order id before it executes, carried by its events in the tx (`OrderExecutedEvent.order_id`,
+  `OrderSavedEvent`, `OrderAmendedEvent.id`, `OrderMessageRefundedEvent`), which links a client order to its Beezee
+  order id exactly (see README "Order tracking").
 - `HistoryOrder` records fills without order ids, only market, side, price, amount, maker, taker, and timestamp.
 
 ## Current chain metadata

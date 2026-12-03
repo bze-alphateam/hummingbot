@@ -18,6 +18,7 @@ from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
     MarketEvent,
     MarketOrderFailureEvent,
+    OrderCancelledEvent,
     OrderFilledEvent,
     SellOrderCompletedEvent,
 )
@@ -522,6 +523,26 @@ class BeezeePriceBandsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal("925"), strategy.buy_budget_left)
         self.assertEqual(1, strategy._buys_today.trades)
         self.assertEqual(Decimal("100"), strategy._buys_today.base)
+        self.assertEqual(TAKER_FEE, strategy._tradebin_fees_today)
+
+    async def test_a_book_trade_with_a_partly_refunded_entry_books_only_what_filled(self):
+        self._set_pool_price(Decimal("0.8"))
+        self.connector.asks = [(Decimal("0.75"), Decimal("100")), (Decimal("0.78"), Decimal("100"))]
+        strategy = self._strategy(venue="best", max_trade_quote=Decimal("1000"), buy_budget_quote=Decimal("1000"))
+        self._run(2)
+        first, second = self.connector.fill_ids[-1]
+        for order_id, price, amount in ((first, Decimal("0.75"), Decimal("100")), (second, Decimal("0.78"), Decimal("40"))):
+            self.connector.trigger_event(MarketEvent.OrderFilled, OrderFilledEvent(
+                timestamp=self.now, order_id=order_id, trading_pair=self.connector.pair, trade_type=TradeType.BUY,
+                order_type=OrderType.LIMIT, price=price, amount=amount, trade_fee=AddedToCostTradeFee(flat_fees=[]),
+            ))
+        self._complete(first, True)
+        # The chain refunded the second entry's other 60 (unfilled_remainder): the connector ends it cancelled.
+        self.connector.trigger_event(MarketEvent.OrderCancelled, OrderCancelledEvent(self.now, second))
+        self.assertIsNone(strategy._pending)
+        self.assertEqual(Decimal("106.2"), strategy._bought_quote)
+        self.assertEqual(Decimal("893.8"), strategy.buy_budget_left)
+        self.assertEqual(Decimal("140"), strategy._buys_today.base)
         self.assertEqual(TAKER_FEE, strategy._tradebin_fees_today)
 
     # === Sanity ===

@@ -20,13 +20,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # ubuntu-latest no longer ships Miniconda, so install it; it exports $CONDA and puts conda on PATH.
+      - name: Install Miniconda
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniconda-version: latest
+          auto-activate-base: true
+          activate-environment: ""
+
       - name: Cache conda dependencies
         id: conda-dependencies
         uses: actions/cache@v5
         with:
           path: |
             /home/runner/conda_pkgs_dir/
-            /usr/share/miniconda/envs
+            ${{ env.CONDA }}/envs
           key: ${{ runner.os }}-bze-conda-${{ hashFiles('setup/environment.yml') }}
 
       - name: Install environment and Hummingbot

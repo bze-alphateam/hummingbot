@@ -26,13 +26,21 @@ from hummingbot.connector.exchange.beezee.beezee_api_data_source import (
     BeezeeAPIDataSource,
     BeezeeTxRefusedError,
     is_denom_halted_error,
+    is_order_not_found_error,
 )
 from hummingbot.connector.exchange.beezee.beezee_api_order_book_data_source import BeezeeAPIOrderBookDataSource
 from hummingbot.connector.exchange.beezee.beezee_api_user_stream_data_source import BeezeeAPIUserStreamDataSource
 from hummingbot.connector.exchange.beezee.beezee_auth import BeezeeAuth
 from hummingbot.connector.exchange.beezee.beezee_delegation import BeezeeDelegation
 from hummingbot.connector.exchange.beezee.beezee_denom_labels import BeezeeDenomLabels
-from hummingbot.connector.exchange.beezee.beezee_events import TradebinEvent, block_tradebin_events, tx_tradebin_events
+from hummingbot.connector.exchange.beezee.beezee_events import (
+    TakerOutcome,
+    TradebinEvent,
+    block_tradebin_events,
+    fill_trade_id,
+    taker_outcomes,
+    tx_tradebin_events,
+)
 from hummingbot.connector.exchange.beezee.beezee_fills import (
     BeezeeFillEntry,
     BeezeeFillError,
@@ -76,41 +84,32 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 
 
 @dataclass
-class QueuedOrderMessage:
-    """A create or cancel message the account queued in a tx, followed until its outcome event.
+class PendingOrderTx:
+    """A create, fill entry or cancel the account sent in a tx whose result was not read yet.
 
-    The tradebin order book is asynchronous: the tx only queues the message and the EndBlock queue executes it in
-    the tx block or a later one. Chain v8.2.0 tags the tx event and every outcome event with the queue `message_id`.
+    Chain v8.3.0 and later execute every order message inside its tx, so the tx result alone settles it: the entry is
+    dropped as soon as its tx is found. It is kept in the saved state, so a restart looks the tx up again.
     """
 
     client_order_id: str
     tx_hash: str
-    # Creates: index of the message among the account's create messages in the tx. None after a restart from a
-    # saved state without it; the message is then matched by its market, side, amount and price.
+    # Creates and fill entries: the position of the message among the account's creates and fill entries in the tx,
+    # which is the position of its order id among the tx's ids of the account. None after a restart from a saved
+    # state without it; the message is then matched by its market, side and price.
     msg_index: Optional[int] = None
     # Cancels: the exchange order id being cancelled.
     order_id: Optional[str] = None
     tx_height: Optional[int] = None
-    message_id: Optional[str] = None
-    # Next block to scan for the outcome.
-    next_height: Optional[int] = None
-    # Fills only: the client order id of the first entry of its MsgFillOrders. A fill never rests: it settles once its
-    # queue message is processed, filled in part or in full and refunded for the rest.
+    # Fills only: the client order id of the first entry of its MsgFillOrders. A fill entry never rests: it settles
+    # in its tx, filled in part or in full and refunded for the rest.
     fill_group: Optional[str] = None
-
-    @property
-    def last_height(self) -> int:
-        return self.tx_height + CONSTANTS.ORDER_OUTCOME_BLOCK_WINDOW - 1
-
-    def in_window(self, height: int) -> bool:
-        # Blocks are taken one at a time from next_height on, so a message never jumps over its outcome block.
-        return self.tx_height is not None and height == self.next_height and height <= self.last_height
 
     def to_json(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
-    def from_json(cls, data: Dict[str, Any]) -> "QueuedOrderMessage":
+    def from_json(cls, data: Dict[str, Any]) -> "PendingOrderTx":
+        # Keys of older saved states (e.g. the chain v8.2.0 queue fields) are dropped.
         return cls(**{key: data.get(key) for key in cls.__dataclass_fields__})
 
 
@@ -235,10 +234,14 @@ class BeezeeExchange(ExchangePyBase):
         self._refused_halted_market_ids: Set[str] = set()
         self._halted_trading_pairs: Dict[str, str] = {}
         self._halt_cancel_tasks: Dict[str, asyncio.Task] = {}
-        self._queued_creates: Dict[str, QueuedOrderMessage] = {}
-        self._queued_cancels: Dict[str, QueuedOrderMessage] = {}
-        self._tx_lookup_tasks: Dict[Tuple[bool, str], asyncio.Task] = {}
+        # Sent creates, fill entries and cancels whose tx result was not read yet, by client order id.
+        self._pending_creates: Dict[str, PendingOrderTx] = {}
+        self._pending_cancels: Dict[str, PendingOrderTx] = {}
+        # One lookup per tx hash: it settles every message of the tx.
+        self._tx_lookup_tasks: Dict[str, asyncio.Task] = {}
         self._last_processed_height: Optional[int] = None
+        # Heights of txs whose creates rested after the block scan had passed them: read once more for maker fills.
+        self._rewind_heights: Set[int] = set()
         self._block_events_cache: Dict[int, List[TradebinEvent]] = {}
         self._block_processing_lock = asyncio.Lock()
         # Resting orders restored from a saved state, checked against UserMarketOrders once fills are caught up.
@@ -699,8 +702,9 @@ class BeezeeExchange(ExchangePyBase):
                 return
             tx_hash = response["tx_response"]["txhash"]
             if fill is not None:
-                # The fill's entries are the tx's first OrderCreateMessageEvents: the swaps emit none.
-                self._register_fill_messages(fill.client_order_ids, tx_hash, first_index=0)
+                # The fill's entries hold all of the tx's order ids (the swaps get none). They are settled by the swap
+                # tx's own lookup, from the same tx result as the swaps.
+                self._register_fill_messages(fill.client_order_ids, tx_hash, first_index=0, follow=False)
             self.logger().info(f"Beezee swap tx {tx_hash} submitted with {len(swaps)} swap(s).")
             for swap in swaps:
                 swap.pending.tx_hash = tx_hash
@@ -727,9 +731,20 @@ class BeezeeExchange(ExchangePyBase):
                 continue
             tx_response = (tx or {}).get("tx_response")
             if tx_response:
+                # A fill sent with the swaps (fill_orders_and_swap) executed before them in the same tx.
+                try:
+                    await self._on_tx_found(tx_hash, tx_response)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self.logger().warning(
+                        f"Failed to settle the fill of Beezee swap tx {tx_hash}. Retrying on the next status update. "
+                        f"Error: {error}"
+                    )
                 await self._settle_swaps(tx_hash, tx_response)
                 return
         waited = int(sum(CONSTANTS.TX_LOOKUP_DELAYS))
+        await self._on_tx_not_found(tx_hash)
         for swap in self._swaps_of_tx(tx_hash):
             self._fail_swap(
                 swap.client_order_id,
@@ -904,10 +919,11 @@ class BeezeeExchange(ExchangePyBase):
     # === Taker fills ===
     #
     # A MsgFillOrders takes resting orders at exactly the given prices and never leaves an order resting. Each entry is
-    # tracked as an in-flight LIMIT order of its own (a taker, exchange id = its tx hash) and settled by its queue
-    # message id like a create (see "Order tracking from chain events"): its OrderExecutedEvents are its fills, and
-    # once its message is processed, the rest was refunded. It then ends FILLED, or CANCELED with the fills it got.
-    # The taker fee is paid once per message, so it is booked on the first fill of any of its entries.
+    # tracked as an in-flight LIMIT order of its own (a taker, exchange id = its tx hash until the tx is read) and
+    # settles in its tx like a create (see "Order tracking from chain events"): it gets the entry's order id, its
+    # OrderExecutedEvents are its fills, and an OrderMessageRefundedEvent (no_match, unfilled_remainder or
+    # max_fills_reached) means the rest went back. It then ends FILLED, or CANCELED with the fills it got. The taker
+    # fee is paid once per message, so it is booked on the first fill of its first entry that filled.
 
     def levels_to_take(
         self, trading_pair: str, side: str, max_amount: Decimal, worst_price: Decimal
@@ -955,8 +971,8 @@ class BeezeeExchange(ExchangePyBase):
     ) -> Tuple[List[str], List[str]]:
         """`fill_orders` and `amm_swaps` in ONE tx: the MsgFillOrders first, then one MsgMultiSwap per swap.
 
-        The tx succeeds or fails as a whole. The swaps settle in the tx itself; the fill settles in its EndBlock and
-        may be refunded in part, which the swaps do not follow. Not batched with other messages. Returns (fill client
+        The tx succeeds or fails as a whole. Both settle in the tx itself, read once: the fill executes first and may
+        be refunded in part, which the swaps do not follow. Not batched with other messages. Returns (fill client
         order ids, swap client order ids). Raises BeezeeFillError or BeezeeSwapError, sending nothing.
         """
         if not swaps:
@@ -1050,20 +1066,21 @@ class BeezeeExchange(ExchangePyBase):
             if self._fill_tasks.get(item.client_order_id) is asyncio.current_task():
                 del self._fill_tasks[item.client_order_id]
 
-    def _register_fill_messages(self, client_order_ids: List[str], tx_hash: str, first_index: int):
-        """The fill's entries are in the tx: each is followed by its OrderCreateMessageEvent, the i-th entry being the
-        tx's (first_index + i)-th one of this account."""
+    def _register_fill_messages(self, client_order_ids: List[str], tx_hash: str, first_index: int, follow: bool = True):
+        """The fill's entries are in the tx: the i-th entry gets the tx's (first_index + i)-th order id of this account.
+        With `follow`, the tx is looked up for them; otherwise the caller reads it (fill_orders_and_swap)."""
         for offset, client_order_id in enumerate(client_order_ids):
             order = self._order_tracker.fetch_tracked_order(client_order_id)
             if order is not None:
                 order.update_exchange_order_id(tx_hash)
                 self._update_order_state(order, OrderState.OPEN)
-            self._queue_message(
-                QueuedOrderMessage(
+            self._track_tx(
+                PendingOrderTx(
                     client_order_id=client_order_id, tx_hash=tx_hash, msg_index=first_index + offset,
                     fill_group=client_order_ids[0],
                 ),
                 is_cancel=False,
+                follow=follow,
             )
         self.logger().info(
             f"Beezee fill transaction submitted. client_order_ids={', '.join(client_order_ids)}, tx_hash={tx_hash}"
@@ -1148,7 +1165,7 @@ class BeezeeExchange(ExchangePyBase):
             self.logger().info(f"Beezee swap {order_id} settles in its own tx and cannot be cancelled.")
             return False
         if self._is_fill(order_id):
-            self.logger().info(f"Beezee fill {order_id} settles in EndBlock and cannot be cancelled.")
+            self.logger().info(f"Beezee fill {order_id} settles in its own tx and cannot be cancelled.")
             return False
         # While a call waits for the order id or sends the cancel, the deferred-cancel retry leaves the order alone.
         self._cancels_in_progress[order_id] += 1
@@ -1178,9 +1195,10 @@ class BeezeeExchange(ExchangePyBase):
                 f"Deferring Beezee cancel until the chain saves the order. client_order_id={order_id}"
             )
             return False
-        if order_id in self._queued_cancels:
+        if order_id in self._pending_cancels:
             return True
-        await self._order_batcher.submit(BatchedOrderMessage(
+        # None when the chain refused the cancel because the order is already gone: it was settled from the book.
+        tx_hash = await self._order_batcher.submit(BatchedOrderMessage(
             client_order_id=order_id,
             is_cancel=True,
             message=data_source.cancel_order_message(
@@ -1189,13 +1207,13 @@ class BeezeeExchange(ExchangePyBase):
             market=market,
             memo=f"hbot-cancel:{order_id}",
         ))
-        return True
+        return tx_hash is not None
 
     # === Batched txs ===
     #
     # Creates and cancels are coalesced by the order batcher: everything submitted within `batch_window_ms` goes into
     # one tx (cancels first, at most `max_messages_per_tx` messages), simulated, signed and broadcast once. The i-th
-    # create message of a tx is resolved by the tx's i-th OrderCreateMessageEvent, a cancel by its order id.
+    # create or fill entry of a tx gets the tx's i-th order id of this account, a cancel is resolved by its order id.
 
     def batch_order_create(self, orders_to_create: List[LimitOrder]) -> List[LimitOrder]:
         for order in orders_to_create:
@@ -1273,7 +1291,7 @@ class BeezeeExchange(ExchangePyBase):
         """Sends the cancels deferred because their order had no chain id yet, once it has one."""
         for client_order_id in list(self._cancel_requested):
             order = self._order_tracker.fetch_tracked_order(client_order_id)
-            if order is None or order.is_done or client_order_id in self._queued_cancels:
+            if order is None or order.is_done or client_order_id in self._pending_cancels:
                 self._cancel_requested.discard(client_order_id)
                 continue
             if len(order.exchange_order_id or "") != CONSTANTS.ORDER_ID_LENGTH or self._cancels_in_progress.get(client_order_id):
@@ -1287,40 +1305,100 @@ class BeezeeExchange(ExchangePyBase):
             del self._deferred_cancel_tasks[client_order_id]
 
     async def _send_order_batch(self, items: List[BatchedOrderMessage]):
-        """Sends a batch in one tx. A simulation refusal of a batch is caused by one of its messages, so: a halted
-        market's creates are dropped and the rest is tried once more, and otherwise every message is sent alone."""
+        """Sends a batch in one tx. A simulation refusal of a batch is caused by one of its messages, so:
+        - a cancel of an order no longer on the book (tradebin 4008, also for a single cancel): the cancels of the
+          orders that are gone are settled from the book and dropped, and the rest is sent once more in one tx;
+        - a halted market's creates are dropped and the rest is tried once more;
+        - otherwise every message is sent alone."""
         try:
             await self._broadcast_batch(items)
             return
         except BeezeeTxRefusedError as error:
             refusal = error
-            if not self._is_message_refusal(refusal, items):
-                await self._reject_batch(items, refusal)
+        if refusal.stage == "simulation" and refusal.is_order_not_found:
+            await self._send_without_gone_cancels(items, refusal)
+            return
+        if not self._is_message_refusal(refusal, items):
+            await self._reject_batch(items, refusal)
+            return
+        remaining = await self._drop_halted_creates(items, refusal) if refusal.is_denom_halted else items
+        if not remaining:
+            return
+        if len(remaining) < len(items):
+            items = remaining
+            try:
+                await self._broadcast_batch(items)
                 return
-            remaining = await self._drop_halted_creates(items, refusal) if refusal.is_denom_halted else items
-            if not remaining:
-                return
-            if len(remaining) < len(items):
-                items = remaining
-                try:
-                    await self._broadcast_batch(items)
+            except BeezeeTxRefusedError as retry_error:
+                refusal = retry_error
+                if not self._is_message_refusal(refusal, items):
+                    await self._reject_batch(items, refusal)
                     return
-                except BeezeeTxRefusedError as retry_error:
-                    refusal = retry_error
-                    if not self._is_message_refusal(refusal, items):
-                        await self._reject_batch(items, refusal)
-                        return
-            self.logger().warning(
-                f"Beezee batch of {len(items)} messages was refused in simulation ({refusal.chain_message}). "
-                f"Sending each message in its own tx."
-            )
+        self.logger().warning(
+            f"Beezee batch of {len(items)} messages was refused in simulation ({refusal.chain_message}). "
+            f"Sending each message in its own tx."
+        )
         for item in items:
             try:
-                await self._broadcast_batch([item])
+                # Alone, a refused message is rejected, or settled when it cancels an order already gone.
+                await self._send_order_batch([item])
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 await self._reject_batch([item], error)
+
+    async def _send_without_gone_cancels(self, items: List[BatchedOrderMessage], refusal: BeezeeTxRefusedError):
+        """The batch was refused because a cancel names an order no longer on the book: settles and drops the cancels
+        whose order is gone, then sends the rest once more in one tx. When none is found gone, the batch is rejected."""
+        remaining = await self._drop_gone_cancels(items)
+        if len(remaining) == len(items):
+            await self._reject_batch(items, refusal)
+            return
+        if not remaining:
+            return
+        try:
+            await self._broadcast_batch(remaining)
+        except BeezeeTxRefusedError as retry_error:
+            await self._reject_batch(remaining, retry_error)
+
+    async def _drop_gone_cancels(self, items: List[BatchedOrderMessage]) -> List[BatchedOrderMessage]:
+        """Settles the batch's cancels whose order is no longer on the book and returns the other messages. The blocks
+        are read up to the latest height first, so a fill that took the order is booked before it ends; when they
+        cannot be read, those cancels are dropped without settling their orders. Nothing is dropped when the book
+        cannot be read."""
+        gone: List[BatchedOrderMessage] = []
+        try:
+            for item in items:
+                if not item.is_cancel:
+                    continue
+                order = self._order_tracker.fetch_tracked_order(item.client_order_id)
+                if order is None or order.is_done or not await self._is_on_book(order):
+                    gone.append(item)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.logger().warning(f"Failed to read the Beezee order book after a refused cancel. Error: {error}")
+            return items
+        if not gone:
+            return items
+        caught_up = await self._catch_up_blocks()
+        for item in gone:
+            order = self._order_tracker.fetch_tracked_order(item.client_order_id)
+            if not caught_up:
+                # Its fills may still be unread: the order stays as it is, until the blocks or a later cancel settle it.
+                self.logger().warning(
+                    f"Beezee cancel of order {item.client_order_id} refused: the order is no longer on the book, but the "
+                    f"blocks could not be read to book its fills. Leaving it as it is for now."
+                )
+            elif order is not None and not order.is_done:
+                state = self._off_book_state(order)
+                self.logger().info(
+                    f"Beezee cancel of order {item.client_order_id} refused: order {order.exchange_order_id} is no longer "
+                    f"on the book (filled, cancelled or merged elsewhere). state={state.name}"
+                )
+                self._update_order_state(order, state)
+            item.resolve(None)
+        return [item for item in items if item not in gone]
 
     @staticmethod
     def _is_message_refusal(error: BeezeeTxRefusedError, items: List[BatchedOrderMessage]) -> bool:
@@ -1333,9 +1411,7 @@ class BeezeeExchange(ExchangePyBase):
         if not items:
             return
         memo = items[0].memo if len(items) == 1 else CONSTANTS.BATCH_MEMO
-        response = await self._build_data_source().simulate_sign_and_broadcast(
-            [item.message for item in items], memo=memo, extra_gas=self._queued_ahead_gas(items)
-        )
+        response = await self._build_data_source().simulate_sign_and_broadcast([item.message for item in items], memo=memo)
         tx_hash = response["tx_response"]["txhash"]
         create_index = 0
         for item in items:
@@ -1347,39 +1423,22 @@ class BeezeeExchange(ExchangePyBase):
             if item.is_cancel:
                 order = self._order_tracker.fetch_tracked_order(item.client_order_id)
                 exchange_order_id = order.exchange_order_id if order is not None else None
-                message = QueuedOrderMessage(client_order_id=item.client_order_id, tx_hash=tx_hash, order_id=exchange_order_id)
+                message = PendingOrderTx(client_order_id=item.client_order_id, tx_hash=tx_hash, order_id=exchange_order_id)
                 self.logger().info(
                     f"Beezee cancel order transaction submitted. client_order_id={item.client_order_id}, "
                     f"exchange_order_id={exchange_order_id}, tx_hash={tx_hash}"
                 )
             else:
-                message = QueuedOrderMessage(client_order_id=item.client_order_id, tx_hash=tx_hash, msg_index=create_index)
+                message = PendingOrderTx(client_order_id=item.client_order_id, tx_hash=tx_hash, msg_index=create_index)
                 create_index += 1
                 self.logger().info(
                     f"Beezee create order transaction submitted. client_order_id={item.client_order_id}, "
                     f"market={item.market.market_id}, tx_hash={tx_hash}, msg_index={message.msg_index}"
                 )
-            self._queue_message(message, is_cancel=item.is_cancel)
+            self._track_tx(message, is_cancel=item.is_cancel)
             item.resolve(tx_hash)
         if len(items) > 1:
             self.logger().info(f"Beezee batch tx {tx_hash} submitted with {len(items)} messages.")
-
-    def _queued_ahead_gas(self, items: List[BatchedOrderMessage]) -> int:
-        """Gas for the messages this account queued whose tx is not in a block yet: they may land in the same block
-        ahead of this tx, and each create pays for every message queued before it on its market. The simulation
-        cannot see them (it runs on the last committed state), and messages of the same tx it already counts."""
-        queued_ahead: Dict[str, int] = {}
-        for message in list(self._queued_creates.values()) + list(self._queued_cancels.values()):
-            order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-            if message.tx_height is None and order is not None:
-                queued_ahead[order.trading_pair] = queued_ahead.get(order.trading_pair, 0) + 1
-        data_source = self._build_data_source()
-        # A fill does not scan the queue (its extra gas grows with its own entries, which the simulation counts).
-        return sum(
-            queued_ahead[item.market.trading_pair] * data_source.queued_message_gas(item.market.market_id)
-            for item in items
-            if not item.is_cancel and not item.fill_client_order_ids and item.market.trading_pair in queued_ahead
-        )
 
     async def _drop_halted_creates(
         self, items: List[BatchedOrderMessage], error: BeezeeTxRefusedError
@@ -1581,7 +1640,7 @@ class BeezeeExchange(ExchangePyBase):
         """Keeps cancelling the open orders on halted pairs until they are gone.
 
         Called on every halted-denoms refresh and status poll. A cancel can be deferred (exchange order id not
-        resolved yet) or fail, and a create queued before the halt still executes, so one attempt is not enough.
+        resolved yet) or fail, and a create sent just before the halt may still rest, so one attempt is not enough.
         An order with a cancel task running or a cancel tx awaiting confirmation is skipped.
         """
         for order in list(self.in_flight_orders.values()):
@@ -1626,18 +1685,24 @@ class BeezeeExchange(ExchangePyBase):
 
     # === Order tracking from chain events ===
     #
-    # Every create and cancel tx is looked up after its broadcast to read the queue `message_id` of its message.
-    # Blocks are then read one by one from RPC `/block_results`: the EndBlock queue emits the outcome of each message
-    # (OrderExecutedEvent, OrderSavedEvent, OrderCanceledEvent) tagged with that `message_id`, and a resting order's
-    # later fills carry its order id. Processing a block twice is harmless: fills are deduplicated by trade id.
+    # Chain v8.3.0 and later execute every create, MsgFillOrders entry and cancel inside its tx. Each tx the connector
+    # sends is looked up once after its broadcast, and its result settles all of its messages:
+    # - every create and fill entry of this account gets the order id the chain gave it: the k-th distinct id among
+    #   the account's order events of the tx belongs to the account's k-th create or fill entry (see
+    #   `taker_outcomes`). Its OrderExecutedEvents are its taker fills; it then rests (OrderSavedEvent or
+    #   OrderAmendedEvent), ends with the rest refunded (OrderMessageRefundedEvent) or filled in full;
+    # - every cancel ends with the OrderCanceledEvent of its order.
+    # Resting orders are followed through the blocks, read one by one from RPC `/block_results`: their maker fills
+    # (OrderExecutedEvent by order id), and cancels or merges of them made outside the bot. Fills are deduplicated by
+    # trade id, so reading a block twice is harmless.
 
     @property
     def tracking_states(self) -> Dict[str, Any]:
         states = super().tracking_states
         states[CONSTANTS.TRACKING_STATE_KEY] = {
             "last_processed_height": self._last_processed_height,
-            "creates": {client_order_id: message.to_json() for client_order_id, message in self._queued_creates.items()},
-            "cancels": {client_order_id: message.to_json() for client_order_id, message in self._queued_cancels.items()},
+            "creates": {client_order_id: message.to_json() for client_order_id, message in self._pending_creates.items()},
+            "cancels": {client_order_id: message.to_json() for client_order_id, message in self._pending_cancels.items()},
             "fills_counted_through": dict(self._fills_counted_through),
             "swaps": {client_order_id: swap.to_json() for client_order_id, swap in self._pending_swaps.items()},
             "fills": {
@@ -1668,58 +1733,66 @@ class BeezeeExchange(ExchangePyBase):
                 self._pending_swaps[client_order_id] = PendingSwap.from_json(saved_swaps[client_order_id])
                 self._swaps_to_resume.add(client_order_id)
             elif client_order_id in saved_creates:
-                # Created but not yet saved by the chain: resume from the create tx.
-                self._queued_creates[client_order_id] = QueuedOrderMessage.from_json(saved_creates[client_order_id])
+                # Sent but its tx not read yet: the tx is looked up again.
+                self._pending_creates[client_order_id] = PendingOrderTx.from_json(saved_creates[client_order_id])
             elif len(exchange_order_id) == CONSTANTS.TX_HASH_LENGTH:
-                # A state saved without the tx details: the create message is matched by its values.
-                self._queued_creates[client_order_id] = QueuedOrderMessage(
+                # A state saved without the tx details: the create is matched by its values.
+                self._pending_creates[client_order_id] = PendingOrderTx(
                     client_order_id=client_order_id, tx_hash=exchange_order_id,
                     fill_group=self._fill_groups.get(client_order_id),
                 )
             elif len(exchange_order_id) == CONSTANTS.ORDER_ID_LENGTH:
                 if client_order_id in saved_cancels:
-                    self._queued_cancels[client_order_id] = QueuedOrderMessage.from_json(saved_cancels[client_order_id])
+                    self._pending_cancels[client_order_id] = PendingOrderTx.from_json(saved_cancels[client_order_id])
                 self._orders_to_verify.add(client_order_id)
             elif not exchange_order_id:
                 # Stopped while the create was on its way, before its tx hash was known.
                 self._restored_without_tx.add(client_order_id)
 
-    def _queued_messages(self, is_cancel: bool) -> Dict[str, QueuedOrderMessage]:
-        return self._queued_cancels if is_cancel else self._queued_creates
+    def _pending_messages(self, is_cancel: bool) -> Dict[str, PendingOrderTx]:
+        return self._pending_cancels if is_cancel else self._pending_creates
 
-    def _queue_message(self, message: QueuedOrderMessage, is_cancel: bool):
-        self._queued_messages(is_cancel)[message.client_order_id] = message
-        self._start_tx_lookup(message, is_cancel)
+    def _track_tx(self, message: PendingOrderTx, is_cancel: bool, follow: bool = True):
+        self._pending_messages(is_cancel)[message.client_order_id] = message
+        if follow:
+            self._start_tx_lookup(message.tx_hash)
 
-    def _start_tx_lookup(self, message: QueuedOrderMessage, is_cancel: bool):
-        key = (is_cancel, message.client_order_id)
-        task = self._tx_lookup_tasks.get(key)
+    def _start_tx_lookup(self, tx_hash: str):
+        task = self._tx_lookup_tasks.get(tx_hash)
         if task is None or task.done():
-            self._tx_lookup_tasks[key] = safe_ensure_future(self._look_up_tx(message, is_cancel))
+            self._tx_lookup_tasks[tx_hash] = safe_ensure_future(self._look_up_tx(tx_hash))
 
-    async def _look_up_tx(self, message: QueuedOrderMessage, is_cancel: bool):
+    def _messages_of_tx(self, tx_hash: str) -> Tuple[List[PendingOrderTx], List[PendingOrderTx]]:
+        """The tx's pending creates and fill entries (in message order, unknown positions last) and cancels."""
+        creates = sorted(
+            (message for message in self._pending_creates.values() if message.tx_hash == tx_hash),
+            key=lambda message: (message.msg_index is None, message.msg_index or 0),
+        )
+        cancels = [message for message in self._pending_cancels.values() if message.tx_hash == tx_hash]
+        return creates, cancels
+
+    async def _look_up_tx(self, tx_hash: str):
         try:
             for delay in CONSTANTS.TX_LOOKUP_DELAYS:
                 await self._sleep(delay)
-                if self._queued_messages(is_cancel).get(message.client_order_id) is not message:
+                if not any(self._messages_of_tx(tx_hash)):
                     return
                 # None only when the node answers "not found": a failed request raises and is retried later.
-                tx = await self._fetch_tx(message.tx_hash)
+                tx = await self._fetch_tx(tx_hash)
                 tx_response = (tx or {}).get("tx_response")
                 if tx_response:
-                    await self._on_tx_found(message, is_cancel, tx_response)
+                    await self._on_tx_found(tx_hash, tx_response)
                     return
-            await self._on_tx_not_found(message, is_cancel)
+            await self._on_tx_not_found(tx_hash)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self.logger().warning(
-                f"Failed to follow Beezee tx {message.tx_hash} (client_order_id={message.client_order_id}). "
-                f"Retrying on the next status update. Error: {error}"
+                f"Failed to follow Beezee tx {tx_hash}. Retrying on the next status update. Error: {error}"
             )
 
     async def _fetch_tx(self, tx_hash: str) -> Optional[Dict[str, Any]]:
-        # The lookups of a batch's messages run in step, so they share the request in flight for their tx.
+        # A tx read by its order lookup and its swap follower at once shares the request in flight.
         task = self._tx_fetch_tasks.get(tx_hash)
         if task is None:
             # Its error goes to the lookups awaiting it, which log and retry it.
@@ -1734,101 +1807,232 @@ class BeezeeExchange(ExchangePyBase):
         if not task.cancelled():
             task.exception()  # retrieved here too, for when every lookup awaiting it was cancelled
 
-    async def _on_tx_not_found(self, message: QueuedOrderMessage, is_cancel: bool):
+    async def _on_tx_not_found(self, tx_hash: str):
         waited = int(sum(CONSTANTS.TX_LOOKUP_DELAYS))
-        if is_cancel:
-            self._queued_cancels.pop(message.client_order_id, None)
+        creates, cancels = self._messages_of_tx(tx_hash)
+        for message in cancels:
+            self._pending_cancels.pop(message.client_order_id, None)
             order = self._order_tracker.fetch_tracked_order(message.client_order_id)
             if order is not None:
                 self.logger().warning(
-                    f"Beezee cancel tx {message.tx_hash} was not found within {waited} s. The order stays open. "
+                    f"Beezee cancel tx {tx_hash} was not found within {waited} s. The order stays open. "
                     f"client_order_id={message.client_order_id}"
                 )
                 self._update_order_state(order, self._open_state(order))
-        else:
+        for message in creates:
             await self._settle_create_from_book(message, f"its tx was not found within {waited} s")
 
-    async def _on_tx_found(self, message: QueuedOrderMessage, is_cancel: bool, tx_response: Dict[str, Any]):
-        order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-        if order is None:
-            self._queued_messages(is_cancel).pop(message.client_order_id, None)
+    async def _on_tx_found(self, tx_hash: str, tx_response: Dict[str, Any]):
+        """Settles every pending create, fill entry and cancel of the tx. A message leaves its pending map as it
+        settles, so a lookup retried after an error settles only the rest."""
+        height = int(tx_response["height"])
+        creates, cancels = self._messages_of_tx(tx_hash)
+        for message in creates + cancels:
+            message.tx_height = height
+        if int(tx_response.get("code", 0)) != 0:
+            await self._on_tx_failed(tx_hash, tx_response, creates, cancels)
             return
-        code = int(tx_response.get("code", 0))
-        if code != 0:
-            self._queued_messages(is_cancel).pop(message.client_order_id, None)
-            raw_log = tx_response.get("raw_log")
-            if is_cancel:
-                self.logger().warning(
-                    f"Beezee cancel tx {message.tx_hash} failed with code {code}: {raw_log}. The order stays open. "
-                    f"client_order_id={message.client_order_id}"
-                )
-                self._update_order_state(order, self._open_state(order))
+        events = tx_tradebin_events(tx_response)
+        if creates:
+            await self._settle_creates(tx_hash, height, events, creates)
+        if cancels:
+            # The blocks are read up to the tx first, so a fill that took a cancelled order before is booked. When
+            # they cannot be read, the cancels stay pending and the tx is looked up again on the next update.
+            if not await self._catch_up_blocks():
                 return
-            if is_denom_halted_error(code, tx_response.get("codespace"), raw_log):
-                market = await self._build_data_source().get_market_by_trading_pair(order.trading_pair)
-                await self._mark_market_halted_by_chain(market)
+            for message in cancels:
+                await self._settle_cancel(message, events)
+
+    async def _on_tx_failed(
+        self, tx_hash: str, tx_response: Dict[str, Any], creates: List[PendingOrderTx], cancels: List[PendingOrderTx]
+    ):
+        """A failed tx was reverted as a whole: its creates and fill entries placed nothing, and its cancels cancelled
+        nothing. When it failed because one of its cancels names an order already gone (tradebin 4008, the order was
+        filled between simulation and inclusion), that order is settled from the book and the others stay open."""
+        code = int(tx_response.get("code", 0))
+        codespace = tx_response.get("codespace")
+        raw_log = tx_response.get("raw_log")
+        orders = [self._order_tracker.fetch_tracked_order(message.client_order_id) for message in creates]
+        halted_pairs = {order.trading_pair for order in orders if order is not None}
+        if is_denom_halted_error(code, codespace, raw_log) and len(halted_pairs) == 1:
+            market = await self._build_data_source().get_market_by_trading_pair(next(iter(halted_pairs)))
+            await self._mark_market_halted_by_chain(market)
+        for message, order in zip(creates, orders):
+            self._pending_creates.pop(message.client_order_id, None)
+            if message.fill_group:
+                self._refresh_balances_soon()
+            if order is None:
+                continue
             self.logger().warning(
-                f"Beezee create tx {message.tx_hash} failed with code {code}: {raw_log}. "
+                f"Beezee {'fill' if message.fill_group else 'create'} tx {tx_hash} failed with code {code}: {raw_log}. "
                 f"client_order_id={message.client_order_id}"
             )
             self._update_order_state(order, OrderState.FAILED)
+        order_gone = is_order_not_found_error(code, codespace, raw_log)
+        if order_gone and cancels and not await self._catch_up_blocks():
+            # A gone order is settled only once its fills are read: the cancels stay pending for the next lookup.
             return
-
-        events = tx_tradebin_events(tx_response)
-        if is_cancel:
-            event = next(
-                (
-                    event for event in events
-                    if event.type == CONSTANTS.ORDER_CANCEL_MESSAGE_EVENT
-                    and event.get("creator") == self._account_address
-                    and event.get("orderId") == message.order_id
-                ),
-                None,
-            )
-        else:
-            event = await self._create_message_event(message, order, events)
-        if event is None or not event.get("message_id"):
-            self._queued_messages(is_cancel).pop(message.client_order_id, None)
-            kind = "cancel" if is_cancel else "create"
+        for message in cancels:
+            if self._pending_cancels.get(message.client_order_id) is not message:
+                # Settled meanwhile, e.g. filled in full by a block just read.
+                continue
+            order = self._order_tracker.fetch_tracked_order(message.client_order_id)
+            if order is None or order.is_done:
+                self._pending_cancels.pop(message.client_order_id, None)
+                continue
+            if order_gone and not await self._is_on_book(order):
+                self._pending_cancels.pop(message.client_order_id, None)
+                state = self._off_book_state(order)
+                self.logger().info(
+                    f"Beezee cancel tx {tx_hash} failed with code {code}: order {order.exchange_order_id} is no longer on "
+                    f"the book. client_order_id={message.client_order_id}, state={state.name}"
+                )
+                self._update_order_state(order, state)
+                continue
+            self._pending_cancels.pop(message.client_order_id, None)
             self.logger().warning(
-                f"Beezee {kind} tx {message.tx_hash} has no matching order message event. "
+                f"Beezee cancel tx {tx_hash} failed with code {code}: {raw_log}. The order stays open. "
                 f"client_order_id={message.client_order_id}"
             )
-            self._update_order_state(order, self._open_state(order) if is_cancel else OrderState.FAILED)
-            return
-        # Under the lock, so a pass already past the tx height cannot take this message in mid-way.
-        async with self._block_processing_lock:
-            message.tx_height = int(tx_response["height"])
-            message.message_id = event.get("message_id")
-            message.next_height = message.tx_height
-        await self._process_blocks()
+            self._update_order_state(order, self._open_state(order))
 
-    async def _create_message_event(
-        self, message: QueuedOrderMessage, order: InFlightOrder, events: List[TradebinEvent]
-    ) -> Optional[TradebinEvent]:
-        # The tx emits one OrderCreateMessageEvent per create message, in message order.
-        create_events = [
-            event for event in events
-            if event.type == CONSTANTS.ORDER_CREATE_MESSAGE_EVENT and event.get("creator") == self._account_address
-        ]
-        if message.msg_index is not None:
-            return create_events[message.msg_index] if message.msg_index < len(create_events) else None
+    async def _settle_creates(
+        self, tx_hash: str, height: int, events: List[TradebinEvent], creates: List[PendingOrderTx]
+    ):
+        outcomes = taker_outcomes(events, self._account_address)
+        unmapped: List[PendingOrderTx] = []
+        rested = False
+        # Under the lock, so a block pass cannot read a block of the new resting orders half-way.
+        async with self._block_processing_lock:
+            assigned = await self._assign_outcomes(creates, outcomes)
+            for message in creates:
+                if self._pending_creates.get(message.client_order_id) is not message:
+                    continue
+                outcome = assigned.get(message.client_order_id)
+                if outcome is None:
+                    unmapped.append(message)
+                    continue
+                order = self._order_tracker.fetch_tracked_order(message.client_order_id)
+                if order is None:
+                    self._pending_creates.pop(message.client_order_id)
+                    continue
+                rested = await self._settle_create(message, order, outcome, height) or rested
+            if rested and (self._last_processed_height is None or height <= self._last_processed_height):
+                # A maker fill of a new order in a block already read was not booked: its id was not known yet.
+                self._rewind_heights.add(height)
+        if any(message.fill_group for message in creates):
+            # A fill got back the escrow it did not spend.
+            self._refresh_balances_soon()
+        if unmapped:
+            self.logger().error(
+                f"Beezee tx {tx_hash} holds {len(outcomes)} order id(s) of this account, fewer than its creates and "
+                f"fill entries: {', '.join(message.client_order_id for message in unmapped)} got none. Settling them "
+                f"from the order book."
+            )
+            for message in unmapped:
+                await self._settle_unmapped_create(message, height)
+        if rested:
+            await self._update_order_status()
+
+    async def _assign_outcomes(
+        self, creates: List[PendingOrderTx], outcomes: List[TakerOutcome]
+    ) -> Dict[str, TakerOutcome]:
+        """The outcome of each create or fill entry by client order id: the one at its message position, or for a
+        message restored without its position, the first unclaimed one with its market, side and price."""
+        assigned: Dict[str, TakerOutcome] = {}
+        claimed: Set[int] = set()
+        for message in creates:
+            if message.msg_index is not None and message.msg_index < len(outcomes):
+                assigned[message.client_order_id] = outcomes[message.msg_index]
+                claimed.add(message.msg_index)
+        data_source = self._build_data_source()
+        for message in creates:
+            order = self._order_tracker.fetch_tracked_order(message.client_order_id)
+            if message.msg_index is not None or order is None:
+                continue
+            market = await data_source.get_market_by_trading_pair(order.trading_pair)
+            for index, outcome in enumerate(outcomes):
+                if (
+                    index not in claimed
+                    and outcome.market_id == market.market_id
+                    and outcome.side == self._side(order.trade_type)
+                    and outcome.price
+                    and chain_price_to_display(outcome.price, market) == order.price
+                ):
+                    message.msg_index = index
+                    assigned[message.client_order_id] = outcome
+                    claimed.add(index)
+                    break
+        return assigned
+
+    async def _settle_create(
+        self, message: PendingOrderTx, order: InFlightOrder, outcome: TakerOutcome, height: int
+    ) -> bool:
+        """Books the create's or fill entry's taker fills and settles it. True when it rests on the book. It leaves the
+        pending map only once nothing can fail any more, so an error keeps it for the next lookup."""
         market = await self._build_data_source().get_market_by_trading_pair(order.trading_pair)
-        claimed = {
-            other.message_id for other in self._queued_creates.values()
-            if other is not message and other.tx_hash == message.tx_hash and other.message_id
-        }
-        for index, event in enumerate(create_events):
-            if (
-                event.get("message_id") not in claimed
-                and event.get("market_id") == market.market_id
-                and event.get("order_type") == self._side(order.trade_type)
-                and chain_amount_to_display(event.get("amount"), market.base) == order.amount
-                and chain_price_to_display(event.get("price"), market) == order.price
-            ):
-                message.msg_index = index
-                return event
-        return None
+        self._pending_creates.pop(message.client_order_id, None)
+        order.update_exchange_order_id(outcome.order_id)
+        for event in outcome.fills:
+            self._process_fill(order, market, event, height, fill_trade_id(event, "taker"), is_taker=True)
+        kind = "fill" if message.fill_group else "order"
+        if outcome.refund is not None:
+            self.logger().info(
+                f"Beezee {kind} {message.client_order_id}: the chain refunded {outcome.refund.get('amount')} base units "
+                f"({outcome.refund.get('reason')}) in tx {message.tx_hash}."
+            )
+        # A fill entry never rests.
+        rests = outcome.rests and not message.fill_group
+        if rests and outcome.amended is not None:
+            self.logger().info(
+                f"Beezee order {message.client_order_id} was merged with order {outcome.amended.get('previous_id')} of "
+                f"this account at the same price: it rests as order {outcome.order_id}."
+            )
+        state = self._open_state(order) if rests else self._off_book_state(order)
+        self.logger().info(
+            f"Beezee {kind} {message.client_order_id} settled in tx {message.tx_hash} at height {height}. "
+            f"exchange_order_id={outcome.order_id}, state={state.name}"
+        )
+        self._update_order_state(order, state)
+        return rests
+
+    async def _settle_unmapped_create(self, message: PendingOrderTx, height: int):
+        """A create or fill entry whose tx holds no order id for it (should not happen on chain v8.3.0: a refused
+        message fails the whole tx; or a tx from an older chain, found again after a restart). A create is settled
+        from the book; a fill entry never rests, so it ends without a fill."""
+        if not message.fill_group:
+            await self._settle_create_from_book(message, f"its tx {message.tx_hash} holds no order id for it", height)
+            return
+        self._pending_creates.pop(message.client_order_id, None)
+        self._refresh_balances_soon()
+        order = self._order_tracker.fetch_tracked_order(message.client_order_id)
+        if order is not None:
+            self._update_order_state(order, OrderState.CANCELED)
+
+    async def _settle_cancel(self, message: PendingOrderTx, events: List[TradebinEvent]):
+        if self._pending_cancels.get(message.client_order_id) is not message:
+            return
+        order = self._order_tracker.fetch_tracked_order(message.client_order_id)
+        if order is None or order.is_done:
+            self._pending_cancels.pop(message.client_order_id, None)
+            return
+        canceled = any(
+            event.type == CONSTANTS.ORDER_CANCELED_EVENT
+            and event.get("owner") == self._account_address
+            and event.get("id") == message.order_id
+            for event in events
+        )
+        if not canceled:
+            # A cancel of a missing order fails its tx on chain v8.3.0, so this is a tx from an older chain.
+            await self._finish_cancel_without_outcome(message, f"its tx holds no OrderCanceledEvent for order {message.order_id}")
+            return
+        self._pending_cancels.pop(message.client_order_id, None)
+        state = self._off_book_state(order)
+        self.logger().info(
+            f"Beezee order {message.client_order_id} cancelled in tx {message.tx_hash} at height {message.tx_height}. "
+            f"exchange_order_id={message.order_id}, state={state.name}"
+        )
+        self._update_order_state(order, state)
 
     def _on_new_block(self):
         self._new_blocks_seen += 1
@@ -1837,24 +2041,33 @@ class BeezeeExchange(ExchangePyBase):
             safe_ensure_future(self._update_order_status())
 
     async def _update_order_status(self):
-        # Order states and fills come from the chain's order events, read block by block (see above).
+        # Resting orders' fills and states come from the chain's order events, read block by block (see above).
+        await self._catch_up_blocks()
+
+    async def _catch_up_blocks(self) -> bool:
+        """Reads the blocks up to the latest height. False when that failed: then no order may be settled off the
+        book, since a fill that took it may still be unread."""
         try:
             await self._process_blocks()
+            return True
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self.logger().warning(f"Failed to read Beezee order events. Retrying on the next update. Error: {error}")
+            return False
 
     async def _process_blocks(self):
         async with self._block_processing_lock:
-            for is_cancel in (False, True):
-                for message in list(self._queued_messages(is_cancel).values()):
-                    if message.tx_height is None:
-                        self._start_tx_lookup(message, is_cancel)
+            for tx_hash in dict.fromkeys(
+                message.tx_hash for message in list(self._pending_creates.values()) + list(self._pending_cancels.values())
+            ):
+                # A fill sent with swaps is settled by the swap tx's own lookup.
+                if not self._swaps_of_tx(tx_hash):
+                    self._start_tx_lookup(tx_hash)
             data_source = self._build_data_source()
             latest_height = await data_source.get_latest_block_height()
             nothing_to_follow = not (
-                self.in_flight_orders or self._queued_creates or self._queued_cancels or self._orders_to_verify
+                self.in_flight_orders or self._pending_creates or self._pending_cancels or self._orders_to_verify
             )
             if self._last_processed_height is None or nothing_to_follow:
                 self._last_processed_height = latest_height
@@ -1865,19 +2078,13 @@ class BeezeeExchange(ExchangePyBase):
                 )
                 await self._reconcile_resting_orders(latest_height)
                 self._last_processed_height = latest_height
-            # Never read further back than the catch-up limit: older messages are settled from the order book.
+            # A rewind never reads further back than the catch-up limit: a create that rested that long ago takes the
+            # fills it missed from the chain state instead.
             floor_height = latest_height - CONSTANTS.MAX_BLOCK_CATCH_UP
-            behind = f"its blocks are more than {CONSTANTS.MAX_BLOCK_CATCH_UP} behind the chain"
-            for message in list(self._queued_creates.values()):
-                if message.tx_height is not None and message.next_height <= floor_height:
-                    await self._settle_create_from_book(message, behind, latest_height)
-            for message in list(self._queued_cancels.values()):
-                if message.tx_height is not None and message.next_height <= floor_height:
-                    await self._finish_cancel_without_outcome(message, behind)
-            start_height = self._last_processed_height + 1
-            for message in list(self._queued_creates.values()) + list(self._queued_cancels.values()):
-                if message.tx_height is not None:
-                    start_height = min(start_height, message.next_height)
+            rewinds = {height for height in self._rewind_heights if height > floor_height}
+            if len(rewinds) < len(self._rewind_heights):
+                await self._reconcile_resting_orders(latest_height)
+            start_height = min({self._last_processed_height + 1} | rewinds)
             for height in range(start_height, latest_height + 1):
                 events = await self._read_block_events(height)
                 if events is None:
@@ -1885,7 +2092,7 @@ class BeezeeExchange(ExchangePyBase):
                     events = []
                 await self._apply_block_events(height, events)
                 self._last_processed_height = max(self._last_processed_height, height)
-            await self._expire_queued_messages()
+            self._rewind_heights.clear()
             await self._resolve_restored_without_tx(latest_height)
             await self._verify_restored_orders()
             self._retry_deferred_cancels()
@@ -1911,11 +2118,6 @@ class BeezeeExchange(ExchangePyBase):
         return events
 
     async def _skip_unreadable_block(self, height: int, latest_height: int):
-        reason = f"block {height} could not be read"
-        for message in [message for message in self._queued_creates.values() if message.in_window(height)]:
-            await self._settle_create_from_book(message, reason, latest_height)
-        for message in [message for message in self._queued_cancels.values() if message.in_window(height)]:
-            await self._finish_cancel_without_outcome(message, reason)
         # The chain state right after the skipped block has the resting orders' exact fills through it; the next
         # blocks are then read as usual. A node that pruned that state too is read at the latest height instead.
         await self._reconcile_resting_orders(height, fallback_height=latest_height)
@@ -1931,203 +2133,97 @@ class BeezeeExchange(ExchangePyBase):
         return events
 
     async def _apply_block_events(self, height: int, events: List[TradebinEvent]):
-        creates = [message for message in self._queued_creates.values() if message.in_window(height)]
-        cancels = [message for message in self._queued_cancels.values() if message.in_window(height)]
-        if events and self._account_address is not None:
-            data_source = self._build_data_source()
-            markets = await data_source.get_all_markets()
-            market_ids = (await data_source.get_symbol_map()).inverse
-            resting = {
-                order.exchange_order_id: order
-                for order in self._order_tracker.all_fillable_orders.values()
-                if len(order.exchange_order_id or "") == CONSTANTS.ORDER_ID_LENGTH
-            }
-            # client order id of a create → the id of its saved order, or None when nothing rested.
-            outcomes: Dict[str, Optional[str]] = {}
-            canceled: Set[str] = set()
-            maker_filled: Set[str] = set()
-            superseded: List[QueuedOrderMessage] = []
-            for index, event in enumerate(events):
-                if event.type in (CONSTANTS.ORDER_CREATE_MESSAGE_EVENT, CONSTANTS.ORDER_CANCEL_MESSAGE_EVENT):
-                    # A message id is reissued only once the queue is empty, so a later tx queuing the same id
-                    # proves our message was already processed. v8.2.0 emits nothing for a refunded create or a
-                    # cancel of an order that is gone, so that message has no outcome left to wait for.
-                    for message in creates + cancels:
-                        if message.message_id == event.get("message_id") and height > message.tx_height:
-                            superseded.append(message)
-                    creates = [message for message in creates if message not in superseded]
-                    cancels = [message for message in cancels if message not in superseded]
-                elif event.type == CONSTANTS.ORDER_EXECUTED_EVENT:
-                    market = markets.get(event.get("market_id"))
-                    if market is None:
-                        continue
-                    # The event's order_type is the side of the resting (maker) order.
-                    resting_order = resting.get(event.get("id"))
-                    if event.get("maker") == self._account_address and resting_order is not None:
-                        self._process_fill(resting_order, market, event, height, f"{height}-{index}-maker", is_taker=False)
-                        maker_filled.add(resting_order.client_order_id)
-                    if event.get("taker") == self._account_address:
-                        message = self._match_create(creates, market_ids, event, self._opposite_side(event.get("order_type")))
-                        if message is not None:
-                            order = self._order_tracker.fetch_order(message.client_order_id)
-                            paid_taker_fee = self._rested_before_tx(event.get("id"), message.tx_height, height, events[:index])
-                            self._process_fill(
-                                order, market, event, height, f"{height}-{index}-taker", is_taker=True,
-                                paid_taker_fee=paid_taker_fee,
-                            )
-                            outcomes.setdefault(message.client_order_id, None)
-                elif event.type == CONSTANTS.ORDER_MESSAGE_REFUNDED_EVENT and event.get("owner") == self._account_address:
-                    # Chain v8.3.0+: the message was processed and this part of it returned, so nothing (more) rests.
-                    message = self._match_create(creates, market_ids, event, event.get("order_type"))
-                    if message is not None:
-                        self.logger().info(
-                            f"Beezee order {message.client_order_id}: the chain refunded {event.get('amount')} base "
-                            f"units ({event.get('reason')}) at height {height}. message_id={message.message_id}"
-                        )
-                        outcomes.setdefault(message.client_order_id, None)
-                elif event.type == CONSTANTS.ORDER_SAVED_EVENT and event.get("owner") == self._account_address:
-                    message = self._match_create(creates, market_ids, event, event.get("order_type"))
-                    if message is not None:
-                        order = self._order_tracker.fetch_order(message.client_order_id)
-                        order.update_exchange_order_id(event.get("id"))
-                        resting[event.get("id")] = order
-                        outcomes[message.client_order_id] = event.get("id")
-                elif event.type == CONSTANTS.ORDER_CANCELED_EVENT and event.get("owner") == self._account_address:
-                    message = next(
-                        (
-                            message for message in cancels
-                            if message.message_id == event.get("message_id") and message.order_id == event.get("id")
-                        ),
-                        None,
-                    )
-                    if message is not None:
-                        canceled.add(message.client_order_id)
-                        continue
-                    # An order id is never reused, so a cancel of one of our resting orders settles it even without
-                    # a queued cancel: one whose state was saved before the cancel tx, or one cancelled outside the bot.
-                    resting_order = resting.get(event.get("id"))
-                    if (
-                        resting_order is not None
-                        and market_ids.get(resting_order.trading_pair) == event.get("market_id")
-                    ):
-                        canceled.add(resting_order.client_order_id)
-            for client_order_id in set(outcomes) | canceled | maker_filled:
-                self._settle_order(client_order_id, height, outcomes, canceled)
-            for message in superseded:
-                if message.client_order_id in outcomes or message.client_order_id in canceled:
-                    continue
-                if message.fill_group and self._queued_creates.get(message.client_order_id) is message:
-                    # A fill never rests: processed means settled, with the fills read so far.
-                    self._settle_order(message.client_order_id, height, {message.client_order_id: None}, set())
-                elif self._queued_creates.get(message.client_order_id) is message:
-                    await self._finish_create_without_outcome(message, f"its message id was reused at height {height}")
-                elif self._queued_cancels.get(message.client_order_id) is message:
-                    await self._finish_cancel_without_outcome(message, f"its message id was reused at height {height}")
-        await self._settle_processed_fills(height, creates)
-        for message in creates + cancels:
-            if message.next_height == height:
-                message.next_height = height + 1
-
-    async def _settle_processed_fills(self, height: int, creates: List[QueuedOrderMessage]):
-        """Settles the fills whose queue message is gone from the state committed at `height`: processed, with no
-        outcome event left to come. Chain v8.2.0 emits nothing for the refunded part of a fill, so a fill matching
-        nothing has no event at all; v8.3.0 emits OrderMessageRefundedEvent and settles before this is needed."""
+        """Applies a block's events to the resting orders only: maker fills, and cancels or merges made outside the bot.
+        The taker side of the account's own messages is booked from their tx, never here, so nothing counts twice."""
+        if not events or self._account_address is None:
+            return
         data_source = self._build_data_source()
-        for message in creates:
-            if not message.fill_group or self._queued_creates.get(message.client_order_id) is not message:
+        markets = await data_source.get_all_markets()
+        market_ids = (await data_source.get_symbol_map()).inverse
+        resting = {
+            order.exchange_order_id: order
+            for order in self._order_tracker.all_fillable_orders.values()
+            if len(order.exchange_order_id or "") == CONSTANTS.ORDER_ID_LENGTH
+        }
+        filled: Set[str] = set()
+        ended: Set[str] = set()
+        for event in events:
+            if event.type == CONSTANTS.ORDER_EXECUTED_EVENT:
+                resting_order = resting.get(event.get("id"))
+                market = markets.get(event.get("market_id"))
+                if event.get("maker") == self._account_address and resting_order is not None and market is not None:
+                    self._process_fill(resting_order, market, event, height, fill_trade_id(event, "maker"), is_taker=False)
+                    filled.add(resting_order.client_order_id)
                 continue
-            order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-            if order is None:
+            if event.get("owner") != self._account_address:
                 continue
-            try:
-                market = await data_source.get_market_by_trading_pair(order.trading_pair)
-                pending = await data_source.is_queue_message_pending(market.market_id, message.message_id, height)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                self.logger().debug(f"Beezee queue read for fill {message.client_order_id} at {height} failed: {error}")
-                continue
-            if pending is False:
-                self._settle_order(message.client_order_id, height, {message.client_order_id: None}, set())
+            if event.type == CONSTANTS.ORDER_CANCELED_EVENT:
+                # An order id is never reused, so the cancel of a resting order with no cancel of ours pending was made
+                # outside the bot (e.g. from the dapp). A cancel of ours is settled from its own tx.
+                resting_order = resting.get(event.get("id"))
+                if (
+                    resting_order is not None
+                    and market_ids.get(resting_order.trading_pair) == event.get("market_id")
+                    and resting_order.client_order_id not in self._pending_cancels
+                ):
+                    ended.add(resting_order.client_order_id)
+            elif event.type == CONSTANTS.ORDER_AMENDED_EVENT:
+                resting_order = resting.get(event.get("previous_id"))
+                if (
+                    resting_order is None
+                    or market_ids.get(resting_order.trading_pair) != event.get("market_id")
+                    or self._is_own_merge(event, resting, markets, market_ids)
+                ):
+                    continue
+                self.logger().warning(
+                    f"Beezee order {resting_order.client_order_id} ({event.get('previous_id')}) was merged into order "
+                    f"{event.get('id')} by a create outside the bot at height {height}. Closing it as cancelled."
+                )
+                ended.add(resting_order.client_order_id)
+                self._refresh_balances_soon()
+        for client_order_id in filled | ended:
+            self._settle_resting_order(client_order_id, ended=client_order_id in ended)
 
-    def _match_create(
-        self,
-        creates: List[QueuedOrderMessage],
-        market_ids: Dict[str, str],
-        event: TradebinEvent,
-        side: str,
-    ) -> Optional[QueuedOrderMessage]:
-        candidates = []
-        for message in creates:
-            order = self._order_tracker.fetch_order(message.client_order_id)
+    def _is_own_merge(
+        self, event: TradebinEvent, resting: Dict[str, InFlightOrder], markets: Dict[str, BeezeeMarket], market_ids: Dict[str, str]
+    ) -> bool:
+        """Whether an OrderAmendedEvent comes from a create of the bot: its new order is tracked, or a create whose tx
+        was not read yet has its market, side and price (the block is read again once that tx is settled)."""
+        if event.get("id") in resting:
+            return True
+        market = markets.get(event.get("market_id"))
+        if market is None:
+            return False
+        for message in self._pending_creates.values():
+            order = self._order_tracker.fetch_tracked_order(message.client_order_id)
             if (
                 order is not None
-                and message.message_id == event.get("message_id")
+                and not message.fill_group
                 and market_ids.get(order.trading_pair) == event.get("market_id")
-                and self._side(order.trade_type) == side
+                and self._side(order.trade_type) == event.get("order_type")
+                and chain_price_to_display(event.get("price"), market) == order.price
             ):
-                candidates.append(message)
-        # A message id is reused only after its previous holder was processed, so the latest tx owns it.
-        return max(candidates, key=lambda message: message.tx_height, default=None)
+                return True
+        return False
 
-    def _settle_order(
-        self,
-        client_order_id: str,
-        height: int,
-        outcomes: Dict[str, Optional[str]],
-        canceled: Set[str],
-    ):
+    def _settle_resting_order(self, client_order_id: str, ended: bool):
         order = self._order_tracker.fetch_order(client_order_id)
-        create = self._queued_creates.pop(client_order_id, None) if client_order_id in outcomes else None
-        if client_order_id in canceled:
-            self._queued_cancels.pop(client_order_id, None)
-        if create is not None and create.fill_group:
-            self._refresh_balances_soon()
-        if order is None:
+        # Not `is_done`: that is already true once the fills cover the order, and then it still has to end FILLED here.
+        if order is None or order.current_state in (OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED):
             return
         if order.executed_amount_base >= order.amount:
-            self._queued_cancels.pop(client_order_id, None)
+            self._pending_cancels.pop(client_order_id, None)
             state = OrderState.FILLED
-        elif client_order_id in canceled:
+        elif ended:
             state = OrderState.CANCELED
-        elif create is not None and outcomes[client_order_id] is None:
-            self.logger().info(
-                f"Beezee order {client_order_id} filled {order.executed_amount_base} of {order.amount} at height "
-                f"{height} and the chain refunded the rest. tx_hash={create.tx_hash}, message_id={create.message_id}"
-            )
-            state = OrderState.CANCELED
-        elif client_order_id in self._queued_cancels:
+        elif client_order_id in self._pending_cancels:
             return
         else:
             state = self._open_state(order)
-        if create is not None:
-            self.logger().info(
-                f"Beezee order {client_order_id} processed at height {height}. exchange_order_id="
-                f"{order.exchange_order_id}, tx_hash={create.tx_hash}, message_id={create.message_id}, state={state.name}"
-            )
         self._update_order_state(order, state)
 
-    def _rested_before_tx(self, order_id: str, tx_height: int, height: int, events_before: List[TradebinEvent]) -> bool:
-        """Whether the crossed order already rested on the book when our create tx ran. Tradebin picks the fee at tx
-        time: taker only when an opposite order rests at that price, so crossing an order saved in the tx block or
-        later (both legs of a same-block self-fill) costs the maker fee. A block missing from the cache counts as
-        rested, so the fee is never under-reported."""
-        def saved(events: List[TradebinEvent]) -> bool:
-            return any(event.type == CONSTANTS.ORDER_SAVED_EVENT and event.get("id") == order_id for event in events)
-
-        if saved(events_before):
-            return False
-        for earlier_height in range(tx_height, height):
-            events = self._block_events_cache.get(earlier_height)
-            if events is None:
-                return True
-            if saved(events):
-                return False
-        return True
-
     def _process_fill(
-        self, order: InFlightOrder, market: BeezeeMarket, event: TradebinEvent, height: int, trade_id: str, is_taker: bool,
-        paid_taker_fee: Optional[bool] = None,
+        self, order: InFlightOrder, market: BeezeeMarket, event: TradebinEvent, height: int, trade_id: str, is_taker: bool
     ):
         if height <= self._fills_counted_through.get(order.client_order_id, -1):
             return
@@ -2143,16 +2239,16 @@ class BeezeeExchange(ExchangePyBase):
                 fill_price=price,
                 fill_base_amount=amount,
                 fill_quote_amount=amount * price,
-                fee=self._fill_fee(order, market, amount, price, is_taker if paid_taker_fee is None else paid_taker_fee),
+                fee=self._fill_fee(order, market, amount, price, is_taker),
                 is_taker=is_taker,
             )
         )
 
     def _fill_fee(self, order: InFlightOrder, market: BeezeeMarket, amount: Decimal, price: Decimal, is_taker: bool):
         """The tradebin fee is a flat amount charged once per create message, at tx time, so it goes on the order's
-        first fill only. The chain charges the taker fee when an opposite order rests at that exact price, else the
-        maker fee; a first fill crossing an order that rested before the create tx counts as taker, any other as
-        maker."""
+        first fill only. The chain charges the taker fee when the create crossed an opposite order at its price (any
+        fill of it in its own tx, also of an order of this account placed earlier in the same tx), else the maker fee:
+        a create's fills from its tx count as taker, later fills of its resting order as maker."""
         group = self._fill_groups.get(order.client_order_id)
         if group is not None:
             # A MsgFillOrders pays the taker fee once, for all of its entries.
@@ -2167,41 +2263,34 @@ class BeezeeExchange(ExchangePyBase):
             is_maker=not is_taker,
         )
 
-    async def _expire_queued_messages(self):
-        window = f"no outcome within {CONSTANTS.ORDER_OUTCOME_BLOCK_WINDOW} blocks of its tx"
-        for message in list(self._queued_creates.values()):
-            if message.tx_height is not None and message.next_height > message.last_height:
-                await self._finish_create_without_outcome(message, window)
-        for message in list(self._queued_cancels.values()):
-            if message.tx_height is not None and message.next_height > message.last_height:
-                await self._finish_cancel_without_outcome(message, window)
-
-    async def _finish_create_without_outcome(self, message: QueuedOrderMessage, reason: str):
-        self._queued_creates.pop(message.client_order_id, None)
+    async def _finish_create_without_outcome(self, message: PendingOrderTx, reason: str):
+        self._pending_creates.pop(message.client_order_id, None)
         if message.fill_group:
             # Its escrow may have come back meanwhile; the fills read so far stay booked.
             self._refresh_balances_soon()
         self.logger().warning(
             f"Beezee order {message.client_order_id} failed: {reason}. tx_hash={message.tx_hash}, "
-            f"message_id={message.message_id}, tx_height={message.tx_height}"
+            f"tx_height={message.tx_height}"
         )
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
         if order is not None:
             self._update_order_state(order, OrderState.FAILED)
 
-    async def _settle_create_from_book(self, message: QueuedOrderMessage, reason: str, height: Optional[int] = None):
-        """Settles a create whose outcome cannot be read from blocks: it rests if the book holds an order of ours with
+    async def _settle_create_from_book(self, message: PendingOrderTx, reason: str, height: Optional[int] = None):
+        """Settles a create whose outcome cannot be read from its tx: it rests if the book holds an order of ours with
         its market, side and price and its amount or less that no tracked order claims (the difference is booked as
         one fill), else it fails."""
         if message.fill_group:
             # A fill never rests, so the book cannot tell its outcome.
             await self._finish_create_without_outcome(message, reason)
             return
-        self._queued_creates.pop(message.client_order_id, None)
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
         if order is None:
+            self._pending_creates.pop(message.client_order_id, None)
             return
+        # Read before the create leaves the pending map: a failed read keeps it for the next lookup.
         order_id, remaining = await self._unclaimed_order_on_book(order, partly_filled=True)
+        self._pending_creates.pop(message.client_order_id, None)
         if order_id is None:
             await self._finish_create_without_outcome(message, reason)
             return
@@ -2238,7 +2327,7 @@ class BeezeeExchange(ExchangePyBase):
     async def _resolve_restored_without_tx(self, height: int):
         """A restored order that has neither a tx nor an order id rests if the book holds an unclaimed order of ours
         with its side and price and its amount or less (the difference is booked as one fill), else it fails. It stays
-        pending while a queued create of the same pair, side, price and amount is unsettled, since that create may own
+        pending while a sent create of the same pair, side, price and amount is unsettled, since that create may own
         the book order, and until a book read succeeds."""
         for client_order_id in list(self._restored_without_tx):
             order = self._order_tracker.fetch_tracked_order(client_order_id)
@@ -2254,7 +2343,7 @@ class BeezeeExchange(ExchangePyBase):
                 self._update_order_state(order, OrderState.FAILED)
                 self._refresh_balances_soon()
                 continue
-            if any(self._is_same_order(order, message) for message in self._queued_creates.values()):
+            if any(self._is_same_order(order, message) for message in self._pending_creates.values()):
                 continue
             order_id, remaining = await self._unclaimed_order_on_book(order, partly_filled=True)
             self._restored_without_tx.discard(client_order_id)
@@ -2301,25 +2390,25 @@ class BeezeeExchange(ExchangePyBase):
             )
         self._update_order_state(order, self._open_state(order))
 
-    def _is_same_order(self, order: InFlightOrder, message: QueuedOrderMessage) -> bool:
+    def _is_same_order(self, order: InFlightOrder, message: PendingOrderTx) -> bool:
         other = self._order_tracker.fetch_tracked_order(message.client_order_id)
         return other is not None and (other.trading_pair, other.trade_type, other.price, other.amount) == (
             order.trading_pair, order.trade_type, order.price, order.amount
         )
 
-    async def _finish_cancel_without_outcome(self, message: QueuedOrderMessage, reason: str):
-        self._queued_cancels.pop(message.client_order_id, None)
+    async def _finish_cancel_without_outcome(self, message: PendingOrderTx, reason: str):
+        self._pending_cancels.pop(message.client_order_id, None)
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
         if order is None or order.is_done:
             return
         if await self._is_on_book(order):
             self.logger().warning(
                 f"Beezee cancel of order {message.client_order_id} did not take effect ({reason}) and the order is "
-                f"still on the book. tx_hash={message.tx_hash}, message_id={message.message_id}"
+                f"still on the book. tx_hash={message.tx_hash}"
             )
             self._update_order_state(order, self._open_state(order))
         else:
-            # Filled before the cancel executed: the fills came from the block events.
+            # Gone from the book: filled (the fills came from the block events) or cancelled.
             self._update_order_state(order, self._off_book_state(order))
 
     async def _verify_restored_orders(self):
@@ -2422,7 +2511,7 @@ class BeezeeExchange(ExchangePyBase):
         return CONSTANTS.SIDE_SELL if side == CONSTANTS.SIDE_BUY else CONSTANTS.SIDE_BUY
 
     async def _all_trade_updates_for_order(self, order: InFlightOrder) -> List[TradeUpdate]:
-        # Fills come from the block events (see _apply_block_events), never from the id-less market history.
+        # Fills come from the tx results and the block events (see above), never from the id-less market history.
         return []
 
     async def _request_order_status(self, tracked_order: InFlightOrder) -> OrderUpdate:
@@ -2431,7 +2520,7 @@ class BeezeeExchange(ExchangePyBase):
             if await self._is_on_book(tracked_order):
                 state = (
                     OrderState.PENDING_CANCEL
-                    if tracked_order.client_order_id in self._queued_cancels
+                    if tracked_order.client_order_id in self._pending_cancels
                     else self._open_state(tracked_order)
                 )
             else:

@@ -8,12 +8,19 @@ from decimal import Decimal
 from test.hummingbot.connector.exchange.beezee.test_beezee_order_tracking import (
     ADDRESS,
     BZE_USDC,
+    MAKER_FEE,
+    OTHER_ADDRESS,
     REST_URL,
     RPC_URL,
     TKN_BZE,
     BeezeeChainTestCase,
     H,
-    block_event,
+    block_results,
+    canceled,
+    executed,
+    oid,
+    refunded,
+    saved,
     tx,
     tx_event,
 )
@@ -152,19 +159,21 @@ def decode_tx(request_kwargs: Dict[str, Any]) -> SentTx:
 
 @dataclass
 class FakeNode:
-    """A BZE node for the connector's tx path: simulation, CheckTx and the tradebin queue.
+    """A BZE node on chain v8.3.0 for the connector's tx path: simulation, CheckTx and in-tx execution.
 
-    Each broadcast tx lands in its own block. Its create messages queue with message ids 0.. in message order and rest
-    in that block with ids from 6820000 on; its cancels cancel their orders in that block; its swaps pay exactly their
-    minimum output in the tx. A fill queues one message per entry and takes, in its block, what `taker_book` (other
-    makers' resting orders) holds at exactly that price; like chain v8.2.0 it emits nothing for the refunded rest, and
-    every queue message is processed (gone from the queue) in its own block.
+    Each broadcast tx lands in its own block and executes inside the tx, its events in the tx result: a create rests
+    with the next order id (ids from 6820000 on, one per create and per fill entry, in message order); a cancel
+    cancels its order; a swap pays exactly its minimum output. A fill entry takes what `taker_book` (other makers'
+    resting orders) holds at exactly its price, and the rest is refunded. Like the chain, the simulation refuses a
+    cancel of an order that is not resting with tradebin 4008 "order not found".
     """
 
     sequence: int = 3
     refuse_simulation: Callable[[SentTx], Optional[str]] = lambda sent: None
     # (code, raw_log) answers for the next broadcasts; afterwards every broadcast passes CheckTx.
     check_tx_answers: List[Tuple[int, str]] = field(default_factory=list)
+    # A landed tx this answers (code, codespace, raw_log) for fails as a whole: it changes nothing and emits nothing.
+    fail_delivery: Callable[[SentTx], Optional[Tuple[int, str, str]]] = lambda sent: None
     simulated: List[SentTx] = field(default_factory=list)
     broadcast: List[SentTx] = field(default_factory=list)
     landed: List[Tuple[str, SentTx]] = field(default_factory=list)
@@ -174,6 +183,10 @@ class FakeNode:
     next_order_id: int = 6820000
     # (market id, resting side, price) -> base amount other makers rest there, for fills.
     taker_book: Dict[Tuple[str, str, Decimal], int] = field(default_factory=dict)
+    # Blocks of other accounts' txs added before the next landed tx.
+    other_blocks: int = 0
+    # While set, every block read is refused (e.g. pruned or a node down).
+    fail_block_reads: bool = False
     # While set, a broadcast reaches the node but its answer waits for this future.
     check_tx_gate: Optional[asyncio.Future] = None
     # While set, a simulation reaches the node but its answer waits for this future.
@@ -183,7 +196,12 @@ class FakeNode:
 
     @property
     def height(self) -> int:
-        return H + len(self.landed)
+        return H + len(self.landed) + self.other_blocks
+
+    def add_block(self, events: List[Dict[str, Any]]):
+        """A block holding one tx of another account with these events."""
+        self.other_blocks += 1
+        self.blocks[self.height] = block_results(self.height, events)
 
     def saved_order_id(self, market_id: str, order_type: str, amount: str, price: Decimal) -> str:
         return next(
@@ -202,6 +220,12 @@ class FakeNode:
                 "code": 32, "message": f"account sequence mismatch, expected {self.sequence}, got {sent.sequence}",
             })
         refusal = self.refuse_simulation(sent)
+        if refusal is None:
+            refusal = next((
+                f"failed to execute message; message index: {index}: order not found"
+                for index, message in enumerate(sent.messages)
+                if message.kind == "cancel" and message.order_id not in self.resting
+            ), None)
         if refusal is not None:
             return CallbackResult(status=400, payload={"code": 2, "message": refusal, "details": []})
         return CallbackResult(payload={"gas_info": {"gas_used": str(80000 * len(sent.messages))}})
@@ -218,76 +242,72 @@ class FakeNode:
             return CallbackResult(payload={"tx_response": {"code": code, "raw_log": raw_log, "txhash": ""}})
         self.sequence += 1
         tx_hash = f"{len(self.landed) + 1:02X}" * 32
+        # Decided before the tx lands, so blocks it adds come before the tx's own block.
+        failure = self.fail_delivery(sent)
         self.landed.append((tx_hash, sent))
-        self._execute(tx_hash, sent)
+        if failure is not None:
+            code, codespace, raw_log = failure
+            self.txs[tx_hash] = tx(tx_hash, self.height, [], code=code, codespace=codespace, raw_log=raw_log)
+            self.blocks[self.height] = block_results(self.height)
+        else:
+            self._execute(tx_hash, sent)
         return CallbackResult(payload={"tx_response": {"code": 0, "txhash": tx_hash}})
+
+    def _new_order_id(self) -> str:
+        order_id = oid(self.next_order_id)
+        self.next_order_id += 1
+        return order_id
 
     def _execute(self, tx_hash: str, sent: SentTx):
         height = self.height
-        tx_events, block_events = [], []
-        # Queue message ids in queue order: one per create and cancel, one per fill entry (swaps do not queue).
-        queued = iter(range(1000))
+        events = []
         for msg_index, message in enumerate(sent.messages):
             if sent.exec_grantee is not None:
                 msg_index = 0  # inside a MsgExec every event carries the MsgExec's index
-            message_id = f"{next(queued):024d}" if message.kind in ("create", "cancel") else None
             if message.kind == "fill":
                 our_side = "buy" if message.order_type == "sell" else "sell"
                 for price, amount in message.entries:
-                    message_id = f"{next(queued):024d}"
-                    tx_events.append(tx_event(
-                        "OrderCreateMessageEvent", msg_index, creator=ADDRESS, market_id=message.market_id,
-                        order_type=our_side, amount=amount, price=price, message_id=message_id,
-                    ))
+                    entry_id = self._new_order_id()
                     key = (message.market_id, message.order_type, Decimal(price))
                     taken = min(int(amount), self.taker_book.get(key, 0))
                     if taken:
                         self.taker_book[key] -= taken
-                        block_events.append(block_event(
-                            "OrderExecutedEvent", id=f"{self.next_order_id:024d}", market_id=message.market_id,
-                            order_type=message.order_type, amount=str(taken), price=price, maker="bze1maker",
-                            taker=ADDRESS, message_id=message_id,
+                        events.append(executed(
+                            oid(9000000 + len(events)), entry_id, message.order_type, str(taken), price, maker="bze1maker",
+                            market_id=message.market_id, msg_index=msg_index,
                         ))
-                        self.next_order_id += 1
+                    if taken < int(amount):
+                        events.append(refunded(
+                            entry_id, our_side, str(int(amount) - taken), "unfilled_remainder" if taken else "no_match",
+                            market_id=message.market_id, msg_index=msg_index,
+                        ))
             elif message.kind == "swap":
-                tx_events.append(tx_event("SwapEvent", msg_index, **{
+                events.append(tx_event("SwapEvent", msg_index, **{
                     "creator": ADDRESS, "pool_id": message.market_id,
                     "in": {"denom": message.input_denom, "amount": message.amount},
                     "out": {"denom": message.min_output_denom, "amount": message.min_output},
                 }))
             elif message.kind == "create":
-                tx_events.append(tx_event(
-                    "OrderCreateMessageEvent", msg_index, creator=ADDRESS, market_id=message.market_id,
-                    order_type=message.order_type, amount=message.amount, price=message.price, message_id=message_id,
-                ))
-                order_id = f"{self.next_order_id:024d}"
-                self.next_order_id += 1
+                order_id = self._new_order_id()
                 self.resting[order_id] = message
-                block_events.append(block_event(
-                    "OrderSavedEvent", id=order_id, market_id=message.market_id, order_type=message.order_type,
-                    amount=message.amount, price=message.price, owner=ADDRESS, message_id=message_id,
+                events.append(saved(
+                    order_id, message.order_type, message.amount, message.price, market_id=message.market_id,
+                    msg_index=msg_index,
                 ))
             else:
-                tx_events.append(tx_event(
-                    "OrderCancelMessageEvent", msg_index, creator=ADDRESS, marketId=message.market_id,
-                    orderId=message.order_id, order_type=message.order_type, message_id=message_id,
+                cancelled = self.resting.pop(message.order_id)
+                events.append(canceled(
+                    message.order_id, message.order_type, cancelled.amount, cancelled.price, market_id=message.market_id,
+                    msg_index=msg_index,
                 ))
-                if self.resting.pop(message.order_id, None) is not None:
-                    block_events.append(block_event(
-                        "OrderCanceledEvent", id=message.order_id, market_id=message.market_id,
-                        order_type=message.order_type, amount="1", price="1", owner=ADDRESS, message_id=message_id,
-                    ))
-        self.txs[tx_hash] = tx(tx_hash, height, tx_events)
-        self.blocks[height] = {"jsonrpc": "2.0", "id": -1, "result": {
-            "height": str(height), "txs_results": [{"code": 0, "events": tx_events}],
-            "finalize_block_events": block_events,
-        }}
+        self.txs[tx_hash] = tx(tx_hash, height, events)
+        self.blocks[height] = block_results(height, events)
 
-    def block_results(self, url, **kwargs) -> CallbackResult:
+    def block_results_answer(self, url, **kwargs) -> CallbackResult:
+        if self.fail_block_reads:
+            return CallbackResult(status=500, body="block results unavailable")
         height = int(URL(url).query["height"])
-        return CallbackResult(payload=self.blocks.get(height) or {"jsonrpc": "2.0", "id": -1, "result": {
-            "height": str(height), "txs_results": None, "finalize_block_events": [],
-        }})
+        return CallbackResult(payload=self.blocks.get(height) or block_results(height))
 
     async def get_tx(self, url, **kwargs) -> CallbackResult:
         if self.block_gate is not None:
@@ -296,10 +316,6 @@ class FakeNode:
         if response is None:
             return CallbackResult(status=404, payload={"code": 5, "message": "tx not found"})
         return CallbackResult(payload=response)
-
-    def abci_query(self, url, **kwargs) -> CallbackResult:
-        # Every queue message is processed in its own block, so the queue is empty at every height.
-        return CallbackResult(payload={"jsonrpc": "2.0", "id": -1, "result": {"response": {"code": 0, "value": None}}})
 
     def status(self, url, **kwargs) -> CallbackResult:
         return CallbackResult(payload={
@@ -345,8 +361,7 @@ class BeezeeBatchingTestCase(BeezeeChainTestCase):
         api.post(f"{REST_URL}{CONSTANTS.BROADCAST_TX_PATH_URL}", repeat=True, callback=self.node.check_tx)
         api.get(re.compile(rf"^{re.escape(REST_URL + CONSTANTS.GET_TX_PATH_URL)}/.*$"), repeat=True, callback=self.node.get_tx)
         api.get(f"{RPC_URL}{CONSTANTS.RPC_STATUS_PATH_URL}", repeat=True, callback=self.node.status)
-        api.get(re.compile(rf"^{re.escape(RPC_URL + CONSTANTS.BLOCK_RESULTS_PATH_URL)}\?.*$"), repeat=True, callback=self.node.block_results)
-        api.get(re.compile(rf"^{re.escape(RPC_URL + CONSTANTS.ABCI_QUERY_PATH_URL)}\?.*$"), repeat=True, callback=self.node.abci_query)
+        api.get(re.compile(rf"^{re.escape(RPC_URL + CONSTANTS.BLOCK_RESULTS_PATH_URL)}\?.*$"), repeat=True, callback=self.node.block_results_answer)
         api.get(
             re.compile(rf"^{re.escape(REST_URL)}/bze/tradebin/user_market_orders/{ADDRESS}(\?.*)?$"),
             repeat=True, callback=self.node.user_market_orders,
@@ -851,6 +866,104 @@ class BeezeeOrderBatchingTests(BeezeeBatchingTestCase):
         self.assertEqual([], self.node.broadcast)
         self.assertIn(order_id, self._failure_messages())
 
+    # --- cancels of orders already gone from the book (tradebin 4008) ---
+
+    def _cancel_orders(self, orders: List[InFlightOrder]) -> List[LimitOrder]:
+        return [LimitOrder(order.client_order_id, "BZE-USDC", False, "BZE", "USDC", order.price, order.amount) for order in orders]
+
+    async def test_a_cancel_refused_because_its_order_filled_ends_the_order_filled(self):
+        await self._restore_resting([self._resting("OID-GONE", "BZE-USDC", oid(6810030), "12000000", "0.0006")])
+        # Another account takes the whole order in a block the connector has not read yet.
+        del self.node.resting[oid(6810030)]
+        self.node.add_block([
+            executed(oid(6810030), oid(6830030), "sell", "12000000", "0.0006", maker=ADDRESS, taker=OTHER_ADDRESS),
+        ])
+
+        self.exchange.cancel("BZE-USDC", "OID-GONE")
+        await self._settle()
+        self.windows[-1].set_result(None)
+        await self._run_until(lambda: "OID-GONE" in self._event_ids(MarketEvent.SellOrderCompleted), "the order did not end filled")
+        await self._settle()
+
+        self.assertEqual([1], [len(sent.messages) for sent in self.node.simulated])
+        self.assertEqual([], self.node.landed)
+        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertEqual({}, self._failure_messages())
+        self._assert_fills([(Decimal("12"), Decimal("0.0006"), MAKER_FEE)])
+
+    async def test_a_cancel_refused_because_its_order_is_gone_settles_nothing_while_the_blocks_cannot_be_read(self):
+        await self._restore_resting([self._resting("OID-GONE", "BZE-USDC", oid(6810031), "12000000", "0.0006")])
+        del self.node.resting[oid(6810031)]
+        self.node.add_block([
+            executed(oid(6810031), oid(6830031), "sell", "12000000", "0.0006", maker=ADDRESS, taker=OTHER_ADDRESS),
+        ])
+        self.node.fail_block_reads = True
+
+        self.exchange.cancel("BZE-USDC", "OID-GONE")
+        await self._settle()
+        self.windows[-1].set_result(None)
+        await self._run_until(lambda: self._logged(logging.WARNING, "Leaving it as it is for now"), "the refusal was not handled")
+        await self._settle()
+
+        # Its fill is still unread, so it is neither closed as cancelled nor as filled.
+        self.assertEqual(OrderState.OPEN, self._state("OID-GONE"))
+        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
+        self.assertEqual([], self._event_ids(MarketEvent.SellOrderCompleted))
+        self.assertEqual([], self.node.landed)
+
+    async def test_a_batch_refused_for_a_gone_order_sends_the_other_cancels_in_one_tx(self):
+        orders = [
+            self._resting(f"OID-{index}", "BZE-USDC", oid(6810040 + index), str(10000000 + index), "0.0006")
+            for index in range(3)
+        ]
+        await self._restore_resting(orders)
+        # Cancelled from the dapp meanwhile.
+        del self.node.resting[oid(6810041)]
+
+        self.exchange.batch_order_cancel(self._cancel_orders(orders))
+        await self._settle()
+
+        self.assertEqual([3, 2], [len(sent.messages) for sent in self.node.simulated])
+        self.assertEqual([[oid(6810040), oid(6810042)]], [[m.order_id for m in sent.messages] for _, sent in self.node.landed])
+        await self._run_until(
+            lambda: {"OID-0", "OID-1", "OID-2"} <= set(self._event_ids(MarketEvent.OrderCancelled)), "not cancelled"
+        )
+        self.assertEqual({}, self._failure_messages())
+        self.assertTrue(self._logged(
+            logging.INFO, f"Beezee cancel of order OID-1 refused: order {oid(6810041)} is no longer on the book"
+        ))
+
+    async def test_a_batch_tx_failed_for_a_gone_order_fails_its_creates_and_reopens_the_other_cancelled_orders(self):
+        orders = [
+            self._resting("OID-A", "BZE-USDC", oid(6810050), "10000000", "0.0006"),
+            self._resting("OID-B", "BZE-USDC", oid(6810051), "11000000", "0.0007"),
+        ]
+        await self._restore_resting(orders)
+
+        def filled_meanwhile(sent: SentTx) -> Optional[Tuple[int, str, str]]:
+            # Another account takes OID-A in full between the simulation and the tx: the whole tx is reverted.
+            del self.node.resting[oid(6810050)]
+            self.node.add_block([
+                executed(oid(6810050), oid(6830050), "sell", "10000000", "0.0006", maker=ADDRESS, taker=OTHER_ADDRESS),
+            ])
+            self.node.fail_delivery = lambda later: None
+            return 4008, "tradebin", "failed to execute message; message index: 0: order not found"
+
+        self.node.fail_delivery = filled_meanwhile
+        created = self.exchange.batch_order_create([self._limit_order("BZE-USDC", True, "10", "0.0003")])
+        self.exchange.batch_order_cancel(self._cancel_orders(orders))
+        await self._settle()
+
+        self.assertEqual([["cancel", "cancel", "create"]], [sent.kinds for _, sent in self.node.landed])
+        await self._run_until(lambda: "OID-A" in self._event_ids(MarketEvent.SellOrderCompleted), "OID-A did not end filled")
+        await self._run_until(lambda: created[0].client_order_id in self._failure_messages(), "the create did not fail")
+        await self._run_until(lambda: self._logged(logging.WARNING, "The order stays open. client_order_id=OID-B"), "OID-B not reopened")
+        await self._settle()
+
+        self.assertEqual(OrderState.OPEN, self._state("OID-B"))
+        self.assertEqual([], self._event_ids(MarketEvent.OrderCancelled))
+        self._assert_fills([(Decimal("10"), Decimal("0.0006"), MAKER_FEE)])
+
 
 class BeezeeMaxMessagesPerTxTests(BeezeeBatchingTestCase):
     config_overrides = {"batch_window_ms": WINDOW_MS, "max_messages_per_tx": 3}
@@ -889,100 +1002,21 @@ class BeezeeMaxMessagesPerTxTests(BeezeeBatchingTestCase):
             self._assert_rests_as_sent(order)
 
 
-# Gas a create on BZE-USDC pays per message queued before it on that market in the same block: the chain's default
-# orderBookQueueMessageScanExtraGas (5000) + 30 per iterator step + 3 per byte of 2 * 73 market id bytes + 200 others.
-BZE_USDC_QUEUED_MESSAGE_GAS = 6068
 # The fake node simulates 80000 gas per message; with gas adjustment 1.3:
 CREATE_GAS = 104000
 # Every tx's gas limit also covers the fee deduction, which the zero-fee simulation skips.
 FEE_DEDUCTION_GAS = 30000
 
 
-class BeezeeQueuedAheadGasTests(BeezeeBatchingTestCase):
-    """Tradebin charges each create for the messages queued before it on its market in the same block. The simulation
-    runs on the last committed state and cannot see them, so the connector adds that gas for its own messages whose
-    tx is not in a block yet."""
-
-    async def _send_alone(self, place: Callable[[], str]) -> str:
-        client_order_id = place()
-        await self._settle()
-        self.windows[-1].set_result(None)
-        await self._settle()
-        return client_order_id
-
-    def _gas_limits(self) -> List[int]:
-        return [sent.gas_limit for _, sent in self.node.landed]
-
-    def _adjusted_gas(self) -> List[int]:
-        """The gas limits less the fixed fee deduction gas every tx carries."""
-        return [gas_limit - FEE_DEDUCTION_GAS for gas_limit in self._gas_limits()]
-
-    async def test_creates_pay_for_the_accounts_messages_queued_ahead_on_their_market(self):
+class BeezeeBatchGasTests(BeezeeBatchingTestCase):
+    async def test_a_create_pays_its_simulated_gas_whatever_else_waits_for_a_block(self):
+        # Chain v8.3.0 has no order queue: messages of the account still waiting for a block add nothing.
         self.node.block_gate = asyncio.get_event_loop().create_future()
+        for price in ("0.0003", "0.0002"):
+            self.exchange.buy("BZE-USDC", Decimal("10"), OrderType.LIMIT, Decimal(price))
+            await self._settle()
+            self.windows[-1].set_result(None)
+            await self._settle()
 
-        await self._send_alone(lambda: self.exchange.buy("BZE-USDC", Decimal("10"), OrderType.LIMIT, Decimal("0.0003")))
-        await self._send_alone(lambda: self.exchange.sell("BZE-USDC", Decimal("11"), OrderType.LIMIT, Decimal("0.0007")))
-        # Another market's queue is not scanned.
-        await self._send_alone(lambda: self.exchange.buy("TKN-BZE", Decimal("12"), OrderType.LIMIT, Decimal("0.5")))
-        # Two creates behind the two queued BZE-USDC messages; the simulation already counts the tx's own messages.
-        self.exchange.batch_order_create(self._ladder(2))
-        await self._settle()
-
-        self.assertEqual([1, 1, 1, 2], [len(sent.messages) for _, sent in self.node.landed])
-        self.assertEqual(
-            [
-                CREATE_GAS,
-                CREATE_GAS + BZE_USDC_QUEUED_MESSAGE_GAS,
-                CREATE_GAS,
-                2 * CREATE_GAS + 2 * 2 * BZE_USDC_QUEUED_MESSAGE_GAS,
-            ],
-            self._adjusted_gas(),
-        )
-
-        # Once their txs are in a block, the queue is executed at that block's end: nothing is ahead any more.
-        self.node.block_gate.set_result(None)
-        await self._run_until(lambda: not self.exchange._queued_creates, "outcomes not read")
-        await self._send_alone(lambda: self.exchange.buy("BZE-USDC", Decimal("13"), OrderType.LIMIT, Decimal("0.0002")))
-
-        self.assertEqual(CREATE_GAS, self._adjusted_gas()[-1])
-
-    async def test_a_message_whose_tx_is_in_a_block_is_not_ahead_even_before_its_outcome_is_read(self):
-        def unsaved(client_order_id: str, tx_hash: str) -> InFlightOrder:
-            return InFlightOrder(
-                client_order_id=client_order_id, trading_pair="BZE-USDC", order_type=OrderType.LIMIT,
-                trade_type=TradeType.BUY, amount=Decimal("5"), price=Decimal("0.0002"), creation_timestamp=1.0,
-                exchange_order_id=tx_hash, initial_state=OrderState.OPEN,
-            )
-
-        self.node.block_gate = asyncio.get_event_loop().create_future()
-        self._restore([unsaved("OID-IN-BLOCK", "AA" * 32), unsaved("OID-PENDING", "BB" * 32)], {
-            "last_processed_height": H,
-            "creates": {
-                "OID-IN-BLOCK": {
-                    "client_order_id": "OID-IN-BLOCK", "tx_hash": "AA" * 32, "msg_index": 0,
-                    "tx_height": H + 1, "message_id": f"{0:024d}", "next_height": H + 1,
-                },
-                "OID-PENDING": {"client_order_id": "OID-PENDING", "tx_hash": "BB" * 32, "msg_index": 0},
-            },
-            "cancels": {},
-        })
-
-        await self._send_alone(lambda: self.exchange.buy("BZE-USDC", Decimal("10"), OrderType.LIMIT, Decimal("0.0003")))
-
-        self.assertEqual([CREATE_GAS + BZE_USDC_QUEUED_MESSAGE_GAS], self._adjusted_gas())
-        self.node.block_gate.set_result(None)
-
-    async def test_a_queued_cancel_counts_ahead_of_a_create_but_a_cancel_pays_nothing_extra(self):
-        await self._restore_resting([self._resting("OID-OLD", "BZE-USDC", "000000000000000006810009", "12000000", "0.0006")])
-        self.node.block_gate = asyncio.get_event_loop().create_future()
-        await self._send_alone(lambda: self.exchange.buy("BZE-USDC", Decimal("10"), OrderType.LIMIT, Decimal("0.0003")))
-
-        await self._send_alone(lambda: self.exchange.cancel("BZE-USDC", "OID-OLD"))
-        await self._send_alone(lambda: self.exchange.buy("BZE-USDC", Decimal("11"), OrderType.LIMIT, Decimal("0.0002")))
-
-        self.assertEqual(["create", "cancel", "create"], [sent.kinds[0] for _, sent in self.node.landed])
-        self.assertEqual(
-            [CREATE_GAS, CREATE_GAS, CREATE_GAS + 2 * BZE_USDC_QUEUED_MESSAGE_GAS],
-            self._adjusted_gas(),
-        )
+        self.assertEqual([CREATE_GAS + FEE_DEDUCTION_GAS] * 2, [sent.gas_limit for _, sent in self.node.landed])
         self.node.block_gate.set_result(None)

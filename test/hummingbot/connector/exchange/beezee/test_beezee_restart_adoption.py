@@ -314,11 +314,11 @@ class BeezeeRestartFillWhileDownTests(RestartedPmmMixin, BeezeeChainTestCase):
         self._start_harness()
 
     async def test_fill_while_down_is_reconciled_and_closes_the_adopted_order(self):
-        # Order 6810887 (buy 10 BZE @ 0.0003) is filled in block H + 3, which the bot missed while down.
+        # Order 6810887 (buy 10 BZE @ 0.0003) is filled in block H + 3 by another account, which the bot missed while down.
         self._restore([self._restored("OID-REST", "000000000000000006810887", True, MID)],
                       {"last_processed_height": H + 2, "creates": {}, "cancels": {}})
         self._mock_latest_height(H + 3)
-        self._mock_blocks({H + 3: load_fixture("block_results_25278999.json")})
+        self._mock_blocks({H + 3: load_fixture("block_results_maker_fill_v830.json")})
         self._mock_user_orders(BZE_USDC, [])
         # One bid at the mid: the adopted order is exactly what PMM proposes, so it keeps it.
         strategy = self._pmm(order_override={"bid": ["buy", "0", "10"]})

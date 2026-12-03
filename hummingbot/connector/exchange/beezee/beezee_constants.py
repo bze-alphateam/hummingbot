@@ -44,10 +44,6 @@ FEE_ALLOWANCE_PATH_URL = "/cosmos/feegrant/v1beta1/allowance"
 # CometBFT RPC
 RPC_STATUS_PATH_URL = "/status"
 BLOCK_RESULTS_PATH_URL = "/block_results"
-ABCI_QUERY_PATH_URL = "/abci_query"
-# Raw store reads of the tradebin queue (chain v8.2.0 key layout: Qm/value/{market id}/{message id}/).
-TRADEBIN_STORE_QUERY_PATH = "/store/tradebin/key"
-QUEUE_MESSAGE_KEY_PREFIX = "Qm/value/"
 
 SIDE_BUY = "buy"
 SIDE_SELL = "sell"
@@ -55,20 +51,19 @@ SIDE_SELL = "sell"
 ORDER_ID_LENGTH = 24
 TX_HASH_LENGTH = 64
 
-# Order tracking from the chain v8.2.0 queue `message_id` events.
+# Order tracking from the tradebin order events (chain v8.3.0 and later: every one is emitted in the tx that caused it).
 TRADEBIN_EVENT_PREFIX = "bze.tradebin."
-ORDER_CREATE_MESSAGE_EVENT = "bze.tradebin.OrderCreateMessageEvent"
-ORDER_CANCEL_MESSAGE_EVENT = "bze.tradebin.OrderCancelMessageEvent"
 ORDER_EXECUTED_EVENT = "bze.tradebin.OrderExecutedEvent"
 ORDER_SAVED_EVENT = "bze.tradebin.OrderSavedEvent"
+# A create merged into the order its owner already rested at that market, side and price: the merged order rests
+# under the new `id`, and `previous_id` no longer exists.
+ORDER_AMENDED_EVENT = "bze.tradebin.OrderAmendedEvent"
 ORDER_CANCELED_EVENT = "bze.tradebin.OrderCanceledEvent"
-# Chain v8.3.0 and later: the unexecuted part of a queued message was returned (reason no_match, unfilled_remainder
-# or below_min_amount). v8.2.0 emits nothing for it.
+# The unexecuted part of a create or fill entry went back in the same tx (reason no_match, unfilled_remainder,
+# below_min_amount or max_fills_reached).
 ORDER_MESSAGE_REFUNDED_EVENT = "bze.tradebin.OrderMessageRefundedEvent"
-# Emitted by MsgMultiSwap for each pool it swaps on, in the tx itself (swaps do not go through the order queue).
+# Emitted by MsgMultiSwap for each pool it swaps on, in the tx itself.
 SWAP_EVENT = "bze.tradebin.SwapEvent"
-# A queued message's outcome is looked for in its tx block and the 19 blocks after it.
-ORDER_OUTCOME_BLOCK_WINDOW = 20
 # A cancel of an order whose create tx is on its way waits this long (s) for the order's chain id before it is
 # deferred; below cancel_all's 20 s at stop, so a stop right after a refresh still cancels its orders.
 CANCEL_WAIT_FOR_ORDER_ID = 15.0
@@ -98,14 +93,6 @@ DEFAULT_GAS_ADJUSTMENT = Decimal("1.3")
 # bzetestnet-3 (v8.2.0): a wallet-mode single MsgCancelOrder simulated 58,345 gas, got limit 75,849 and used 76,172
 # (out of gas); a delegated single cancel simulated about 78,455, got limit 101,992 and used 97,012.
 FEE_DEDUCTION_GAS = 30000
-# Simulation runs against the last committed state, where the tradebin queue is empty. In a block, every create pays
-# extra gas for each message already queued on its market: the tradebin `orderBookQueueMessageScanExtraGas` param
-# plus the store reads of that message (SDK KV gas: a flat cost per iterator step and a cost per key and value byte).
-DEFAULT_QUEUE_MESSAGE_SCAN_GAS = 5000
-KV_ITER_NEXT_COST_FLAT = 30
-KV_READ_COST_PER_BYTE = 3
-# A queued message's store key and value hold its market id twice; this covers the rest (owner, price, amount, ids).
-QUEUE_MESSAGE_FIXED_BYTES = 200
 # Creates and cancels arriving within the window share one tx, at most this many messages per tx.
 DEFAULT_BATCH_WINDOW_MS = 300
 DEFAULT_MAX_MESSAGES_PER_TX = 25
@@ -126,6 +113,10 @@ HALTED_DENOMS_REFRESH_INTERVAL = 60.0
 TRADEBIN_CODESPACE = "tradebin"
 DENOM_HALTED_ERROR_CODE = 4017
 DENOM_HALTED_ERROR_MESSAGE = "denom is halted"
+# MsgCancelOrder of an order that is no longer on the book (filled, cancelled elsewhere or merged). A delivered tx
+# carries the code; a simulation refusal only the text.
+ORDER_NOT_FOUND_ERROR_CODE = 4008
+ORDER_NOT_FOUND_ERROR_MESSAGE = "order not found"
 ACCOUNT_SEQUENCE_MISMATCH_MESSAGE = "account sequence mismatch"
 
 # Delegated modes (see "Delegated account" in README_BZE.md): the grants the granter gives the bot key.

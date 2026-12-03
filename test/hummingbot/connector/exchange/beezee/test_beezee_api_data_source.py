@@ -154,7 +154,7 @@ class BeezeeAPIDataSourceHttpTests(unittest.IsolatedAsyncioTestCase):
         return [json.loads(call.kwargs["data"]) for call in calls]
 
     @aioresponses()
-    async def test_get_trade_fees_parses_v820_coin_params(self, mock_api):
+    async def test_get_trade_fees_parses_coin_params(self, mock_api):
         mock_api.get(
             f"{REST_URL}{CONSTANTS.TRADEBIN_PARAMS_PATH_URL}",
             payload={"params": {
@@ -318,28 +318,15 @@ class BeezeeAPIDataSourceHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context.exception.is_denom_halted)
         self.assertEqual("market ?ubze/uusdc is halted: denom is halted?", context.exception.chain_message)
 
-    @aioresponses()
-    async def test_queued_message_gas_follows_the_chains_scan_param_and_market_id_length(self, mock_api):
-        # Before the params are read: the chain default scan gas 5000 + 30 + 3 * (2 * 10 + 200) bytes.
-        self.assertEqual(5690, self.data_source.queued_message_gas("ubze/uusdc"))
-        self.assertEqual(5690 + 3 * 2 * 3, self.data_source.queued_message_gas("ubze/factory1"))
-
-        mock_api.get(
-            f"{REST_URL}{CONSTANTS.TRADEBIN_PARAMS_PATH_URL}",
-            payload={"params": {"orderBookQueueMessageScanExtraGas": "7000"}},
-        )
-        mock_api.get(
-            f"{REST_URL}{CONSTANTS.TRADEBIN_PARAMS_PATH_URL}",
-            payload={"params": {"order_book_queue_message_scan_extra_gas": "6000"}},
-        )
-        mock_api.get(f"{REST_URL}{CONSTANTS.TRADEBIN_PARAMS_PATH_URL}", payload={"params": {}})
-
-        await self.data_source.get_tradebin_params()
-        self.assertEqual(7690, self.data_source.queued_message_gas("ubze/uusdc"))
-        await self.data_source.get_tradebin_params()
-        self.assertEqual(6690, self.data_source.queued_message_gas("ubze/uusdc"))
-        await self.data_source.get_tradebin_params()
-        self.assertEqual(5690, self.data_source.queued_message_gas("ubze/uusdc"))
+    def test_a_cancel_of_an_order_no_longer_on_the_book_is_recognised_by_code_or_text(self):
+        # A delivered tx carries tradebin 4008; a simulation refusal only the chain's text.
+        self.assertTrue(BeezeeTxRefusedError("broadcast", "order not found", code=4008, codespace="tradebin").is_order_not_found)
+        self.assertTrue(BeezeeTxRefusedError(
+            "simulation", "failed to execute message; message index: 2: order not found"
+        ).is_order_not_found)
+        self.assertFalse(BeezeeTxRefusedError("broadcast", "order not found", code=4008, codespace="bank").is_order_not_found)
+        self.assertFalse(BeezeeTxRefusedError("simulation", "account bze1abc not found").is_order_not_found)
+        self.assertFalse(BeezeeTxRefusedError("broadcast", "not authorized", code=4009, codespace="tradebin").is_order_not_found)
 
     @aioresponses()
     async def test_simulation_error_is_never_broadcast(self, mock_api):

@@ -1,10 +1,10 @@
 """Taker fills (MsgFillOrders): taking resting orders off the order book at exactly their prices.
 
-A fill never rests an order. The tx escrows the funds of every entry and pays the tradebin taker fee once per
-message; each entry is then a queue message of its own, executed in EndBlock against the resting orders at exactly
-its price only, and whatever does not match is refunded. An entry below the chain minimum at its price is skipped by
-the tx without a trace, so such entries are dropped here before sending (and the message ids of the others stay in
-step with the entries).
+A fill never rests an order. Each entry gets an order id of its own and executes inside the tx (chain v8.3.0 and
+later), against the resting orders at exactly its price only; whatever does not match is refunded in the same tx. The
+tradebin taker fee is paid once per message. An entry below the chain minimum at its price is skipped by the tx
+without an id or an event, so such entries are dropped here before sending (and the order ids of the tx stay in step
+with the entries sent).
 """
 
 from dataclasses import dataclass
