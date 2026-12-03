@@ -456,28 +456,13 @@
             "type": "bze.tradebin.OrderExecutedEvent",
             "attributes": [
               {
-                "key": "id",
-                "value": "\"000000000000000006810887\"",
-                "index": true
-              },
-              {
-                "key": "market_id",
-                "value": "\"ubze/ibc/81DA528F4C5546208D1D50F84C2D0B388B45D37AA36FCA622A3CB2D8EF014838\"",
-                "index": true
-              },
-              {
-                "key": "order_type",
-                "value": "\"buy\"",
-                "index": true
-              },
-              {
                 "key": "amount",
                 "value": "\"10000000\"",
                 "index": true
               },
               {
-                "key": "price",
-                "value": "\"0.0003\"",
+                "key": "id",
+                "value": "\"000000000000000006810887\"",
                 "index": true
               },
               {
@@ -486,13 +471,28 @@
                 "index": true
               },
               {
-                "key": "taker",
-                "value": "\"bze1k8py7ynzrrnmzqwk2mkz3a6znatmqshdnnsehy\"",
+                "key": "market_id",
+                "value": "\"ubze/ibc/81DA528F4C5546208D1D50F84C2D0B388B45D37AA36FCA622A3CB2D8EF014838\"",
                 "index": true
               },
               {
                 "key": "order_id",
                 "value": "\"000000000000000006830000\"",
+                "index": true
+              },
+              {
+                "key": "order_type",
+                "value": "\"buy\"",
+                "index": true
+              },
+              {
+                "key": "price",
+                "value": "\"0.0003\"",
+                "index": true
+              },
+              {
+                "key": "taker",
+                "value": "\"bze1k8py7ynzrrnmzqwk2mkz3a6znatmqshdnnsehy\"",
                 "index": true
               },
               {

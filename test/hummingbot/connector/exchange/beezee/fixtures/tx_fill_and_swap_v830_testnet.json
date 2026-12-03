@@ -1,0 +1,1183 @@
+{
+  "tx": {
+    "body": {
+      "messages": [
+        {
+          "@type": "/bze.tradebin.MsgFillOrders",
+          "creator": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+          "market_id": "ubze/factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+          "order_type": "buy",
+          "orders": [
+            {
+              "price": "0.89",
+              "amount": "20000000"
+            }
+          ]
+        },
+        {
+          "@type": "/bze.tradebin.MsgMultiSwap",
+          "creator": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+          "routes": [
+            "factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd_ubze"
+          ],
+          "input": {
+            "denom": "factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "amount": "14588460"
+          },
+          "min_output": {
+            "denom": "ubze",
+            "amount": "19900000"
+          }
+        }
+      ],
+      "memo": "hbot-fill-swap:BZESTETC661b0f1323d160f6de22d92f",
+      "timeout_height": "0",
+      "unordered": false,
+      "timeout_timestamp": null,
+      "extension_options": [],
+      "non_critical_extension_options": []
+    },
+    "auth_info": {
+      "signer_infos": [
+        {
+          "public_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A9daTpEhhTXbIXnKgXE6SXVK13JHInEpKLaoW2xLmkPr"
+          },
+          "mode_info": {
+            "single": {
+              "mode": "SIGN_MODE_DIRECT"
+            }
+          },
+          "sequence": "444"
+        }
+      ],
+      "fee": {
+        "amount": [
+          {
+            "denom": "ubze",
+            "amount": "4779"
+          }
+        ],
+        "gas_limit": "477826",
+        "payer": "",
+        "granter": ""
+      },
+      "tip": null
+    },
+    "signatures": [
+      "+vMkTMGsaFVkoLXD2DMPzCxV8SZZiZ+4wD3kNngt5a8wUIq9AQnDoTe2B5qBa42W47zEFBuxBjggLKUO+4yoDg=="
+    ]
+  },
+  "tx_response": {
+    "height": "4540139",
+    "txhash": "52BB327407EA14E3871FF5429AA183111567FAE7F8AEFC543A3775ABB4D07777",
+    "codespace": "",
+    "code": 0,
+    "data": "12250A232F627A652E747261646562696E2E4D736746696C6C4F7264657273526573706F6E736512380A222F627A652E747261646562696E2E4D73674D756C746953776170526573706F6E736512120A100A0475627A6512083230303030303031",
+    "raw_log": "",
+    "logs": [],
+    "info": "",
+    "gas_wanted": "477826",
+    "gas_used": "363272",
+    "tx": {
+      "@type": "/cosmos.tx.v1beta1.Tx",
+      "body": {
+        "messages": [
+          {
+            "@type": "/bze.tradebin.MsgFillOrders",
+            "creator": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "market_id": "ubze/factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "order_type": "buy",
+            "orders": [
+              {
+                "price": "0.89",
+                "amount": "20000000"
+              }
+            ]
+          },
+          {
+            "@type": "/bze.tradebin.MsgMultiSwap",
+            "creator": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "routes": [
+              "factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd_ubze"
+            ],
+            "input": {
+              "denom": "factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+              "amount": "14588460"
+            },
+            "min_output": {
+              "denom": "ubze",
+              "amount": "19900000"
+            }
+          }
+        ],
+        "memo": "hbot-fill-swap:BZESTETC661b0f1323d160f6de22d92f",
+        "timeout_height": "0",
+        "unordered": false,
+        "timeout_timestamp": null,
+        "extension_options": [],
+        "non_critical_extension_options": []
+      },
+      "auth_info": {
+        "signer_infos": [
+          {
+            "public_key": {
+              "@type": "/cosmos.crypto.secp256k1.PubKey",
+              "key": "A9daTpEhhTXbIXnKgXE6SXVK13JHInEpKLaoW2xLmkPr"
+            },
+            "mode_info": {
+              "single": {
+                "mode": "SIGN_MODE_DIRECT"
+              }
+            },
+            "sequence": "444"
+          }
+        ],
+        "fee": {
+          "amount": [
+            {
+              "denom": "ubze",
+              "amount": "4779"
+            }
+          ],
+          "gas_limit": "477826",
+          "payer": "",
+          "granter": ""
+        },
+        "tip": null
+      },
+      "signatures": [
+        "+vMkTMGsaFVkoLXD2DMPzCxV8SZZiZ+4wD3kNngt5a8wUIq9AQnDoTe2B5qBa42W47zEFBuxBjggLKUO+4yoDg=="
+      ]
+    },
+    "timestamp": "2026-12-03T01:47:26Z",
+    "events": [
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "4779ubze",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze17xpfvakm2amg962yls6f84z3kell8c5lda0te2",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "4779ubze",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze17xpfvakm2amg962yls6f84z3kell8c5lda0te2",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "4779ubze",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "tx",
+        "attributes": [
+          {
+            "key": "fee",
+            "value": "4779ubze",
+            "index": true
+          },
+          {
+            "key": "fee_payer",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "tx",
+        "attributes": [
+          {
+            "key": "acc_seq",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq/444",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "tx",
+        "attributes": [
+          {
+            "key": "signature",
+            "value": "+vMkTMGsaFVkoLXD2DMPzCxV8SZZiZ+4wD3kNngt5a8wUIq9AQnDoTe2B5qBa42W47zEFBuxBjggLKUO+4yoDg==",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "action",
+            "value": "/bze.tradebin.MsgFillOrders",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "module",
+            "value": "tradebin",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "17800000factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "17800000factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "17800000factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "bze.tradebin.OrderExecutedEvent",
+        "attributes": [
+          {
+            "key": "amount",
+            "value": "\"20000000\"",
+            "index": true
+          },
+          {
+            "key": "id",
+            "value": "\"000000000000000000051686\"",
+            "index": true
+          },
+          {
+            "key": "maker",
+            "value": "\"bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l\"",
+            "index": true
+          },
+          {
+            "key": "market_id",
+            "value": "\"ubze/factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd\"",
+            "index": true
+          },
+          {
+            "key": "order_id",
+            "value": "\"000000000000000000062470\"",
+            "index": true
+          },
+          {
+            "key": "order_type",
+            "value": "\"buy\"",
+            "index": true
+          },
+          {
+            "key": "price",
+            "value": "\"0.89\"",
+            "index": true
+          },
+          {
+            "key": "taker",
+            "value": "\"bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq\"",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze1v7uw4xhrcv0vk7qp8jf9lu3hm5d8uu5yjp5qun",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze1v7uw4xhrcv0vk7qp8jf9lu3hm5d8uu5yjp5qun",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "0",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "action",
+            "value": "/bze.tradebin.MsgMultiSwap",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "module",
+            "value": "tradebin",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "14588460factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "14588460factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "14588460factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "14588factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze1v7uw4xhrcv0vk7qp8jf9lu3hm5d8uu5yjp5qun",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "14588factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze1v7uw4xhrcv0vk7qp8jf9lu3hm5d8uu5yjp5qun",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "14588factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "bze.tradebin.SwapEvent",
+        "attributes": [
+          {
+            "key": "creator",
+            "value": "\"bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq\"",
+            "index": true
+          },
+          {
+            "key": "in",
+            "value": "{\"denom\":\"factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd\",\"amount\":\"14588460\"}",
+            "index": true
+          },
+          {
+            "key": "out",
+            "value": "{\"denom\":\"ubze\",\"amount\":\"20000001\"}",
+            "index": true
+          },
+          {
+            "key": "pool_id",
+            "value": "\"factory/bze1z3mkcr2jz424w6m49frgjmy9uhlrx69phqwg3l/testusd_ubze\"",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000001ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000001ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "20000001ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze1v5ragdqeywf3ewcv4yjhkc2xhamwdhzdewlvmq",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_spent",
+        "attributes": [
+          {
+            "key": "spender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "coin_received",
+        "attributes": [
+          {
+            "key": "receiver",
+            "value": "bze1v7uw4xhrcv0vk7qp8jf9lu3hm5d8uu5yjp5qun",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "transfer",
+        "attributes": [
+          {
+            "key": "recipient",
+            "value": "bze1v7uw4xhrcv0vk7qp8jf9lu3hm5d8uu5yjp5qun",
+            "index": true
+          },
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "amount",
+            "value": "100000ubze",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "attributes": [
+          {
+            "key": "sender",
+            "value": "bze18mhtjwczlzqqgvw84uz8lrdv4hqule3jp8allp",
+            "index": true
+          },
+          {
+            "key": "msg_index",
+            "value": "1",
+            "index": true
+          }
+        ]
+      }
+    ]
+  }
+}

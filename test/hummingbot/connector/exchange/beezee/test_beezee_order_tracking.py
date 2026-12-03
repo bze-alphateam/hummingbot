@@ -55,8 +55,9 @@ def load_fixture(name: str) -> Dict[str, Any]:
 
 
 def typed_event(event_type: str, attributes: Dict[str, str], msg_index: int = 0) -> Dict[str, Any]:
-    """A typed event shaped like the chain's: JSON-encoded values, then the sdk's plain `msg_index`."""
-    raw = [{"key": key, "value": json.dumps(value), "index": True} for key, value in attributes.items()]
+    """A typed event shaped like the chain's (as recorded on testnet, chain v8.3.0): its attributes sorted by key with
+    JSON-encoded values, then the sdk's plain `msg_index`."""
+    raw = [{"key": key, "value": json.dumps(value), "index": True} for key, value in sorted(attributes.items())]
     raw.append({"key": "msg_index", "value": str(msg_index), "index": True})
     return {"type": f"bze.tradebin.{event_type}", "attributes": raw}
 
@@ -91,9 +92,10 @@ def canceled(order_id: str, side: str = "buy", amount: str = "10000000", price: 
 
 
 def refunded(order_id: str, side: str, amount: str, reason: str, owner: str = ADDRESS, market_id: str = BZE_USDC,
-             msg_index: int = 0) -> Dict[str, Any]:
+             msg_index: int = 0, refund: Optional[str] = None) -> Dict[str, Any]:
+    """`refund` is the coin given back: the base of a sell, the quote of a buy (amount x price)."""
     return tx_event("OrderMessageRefundedEvent", msg_index, order_id=order_id, market_id=market_id, order_type=side,
-                    owner=owner, amount=amount, refund=f"{amount}ubze", reason=reason)
+                    owner=owner, amount=amount, refund=f"{amount}ubze" if refund is None else refund, reason=reason)
 
 
 def block_results(height: int, *txs: List[Dict[str, Any]], finalize_events: List[Dict[str, Any]] = ()) -> Dict[str, Any]:
@@ -131,6 +133,11 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
     trading_pairs: List[str] = ["BZE-USDC", "TKN-BZE"]
     # The account the txs are signed with: ADDRESS itself in the wallet modes, the bot key in the delegated modes.
     signer_address: str = ADDRESS
+    # The traded account (the fixtures' order owner), the markets `all_markets` lists, the denom metadata and the labels.
+    account_address: str = ADDRESS
+    markets: List[Dict[str, str]] = [{"base": "ubze", "quote": USDC}, {"base": TKN, "quote": "ubze"}]
+    metadata: Dict[str, Dict[str, Any]] = METADATA
+    denom_labels: Dict[str, str] = {USDC: "USDC", TKN: "TKN"}
 
     def _account_type(self):
         """The connector's account type. The traded account is always ADDRESS, the fixtures' order owner."""
@@ -152,11 +159,11 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
             network=BeezeeCustomNetworkMode(rest_endpoint=REST_URL, rpc_endpoint=RPC_URL, chain_id="beezee-1"),
             account_type=self._account_type(),
             # The harness names its test tokens USDC and TKN; on beezee-1 the asset list would call them USDC.INJ and OSMO.
-            denom_labels={USDC: "USDC", TKN: "TKN"},
+            denom_labels=self.denom_labels,
             **self.config_overrides,
         )
         self.exchange = BeezeeExchange(connector_configuration=config, trading_pairs=self.trading_pairs)
-        self.assertEqual(ADDRESS, self.exchange._account_address)
+        self.assertEqual(self.account_address, self.exchange._account_address)
         self.exchange._set_current_timestamp(1640780000)
 
         async def no_wait(_delay: float):
@@ -195,9 +202,9 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
     def _mock_chain_state(self):
         api = self.mock_api
         api.get(re.compile(rf"^{re.escape(REST_URL + CONSTANTS.TRADING_PAIRS_PATH_URL)}(\?.*)?$"), repeat=True, payload={
-            "market": [{"base": "ubze", "quote": USDC}, {"base": TKN, "quote": "ubze"}], "pagination": {"next_key": None},
+            "market": self.markets, "pagination": {"next_key": None},
         })
-        for denom, metadata in METADATA.items():
+        for denom, metadata in self.metadata.items():
             api.get(
                 f"{REST_URL}{CONSTANTS.DENOM_METADATA_PATH_URL}/{denom.replace('/', '%2F')}",
                 repeat=True, payload={"metadata": metadata},
@@ -218,7 +225,7 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
             "account": {"account_number": "7", "sequence": "3"},
         })
         self._mock_simulate()
-        api.get(f"{REST_URL}{CONSTANTS.BALANCES_PATH_URL}/{ADDRESS}", repeat=True, payload={"balances": []})
+        api.get(f"{REST_URL}{CONSTANTS.BALANCES_PATH_URL}/{self.account_address}", repeat=True, payload={"balances": []})
         api.get(re.compile(rf"^{re.escape(REST_URL + CONSTANTS.ALL_USER_DUST_PATH_URL)}(\?.*)?$"), repeat=True, payload={"list": []})
 
     def _mock_simulate(self):
@@ -273,7 +280,7 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
             )
 
     def _user_orders_url(self) -> re.Pattern:
-        return re.compile(rf"^{re.escape(REST_URL)}/bze/tradebin/user_market_orders/{ADDRESS}(\?.*)?$")
+        return re.compile(rf"^{re.escape(REST_URL)}/bze/tradebin/user_market_orders/{self.account_address}(\?.*)?$")
 
     def _mock_live_book(self, order_ids: List[str]):
         """`user_market_orders` answers whatever `self.book` holds at the time of the request."""
@@ -284,7 +291,7 @@ class BeezeeChainTestCase(unittest.IsolatedAsyncioTestCase):
 
     def _mock_user_orders(self, market_id: str, order_ids: List[str], repeat: bool = False):
         self.mock_api.get(
-            re.compile(rf"^{re.escape(REST_URL)}/bze/tradebin/user_market_orders/{ADDRESS}(\?.*)?$"),
+            self._user_orders_url(),
             repeat=repeat,
             payload={"list": [{"id": order_id, "market_id": market_id} for order_id in order_ids], "pagination": {"next_key": None}},
         )
