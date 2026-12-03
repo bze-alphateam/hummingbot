@@ -6,6 +6,11 @@ Each test settles them through the same restore + tx lookup + block paths as the
 test_beezee_order_tracking.py. The traded account is the recorded order owner, run in delegated mode with the bot key of
 test_beezee_delegated.py (wallet and delegated mode track orders the same way, and a fixture's account cannot be signed
 for here).
+
+Every tx answer is recorded. Three tests have no recorded block for their tx's height and mock that block as one tx
+holding the tx's own recorded events (`block_results(height, tradebin_events(response))`): the create refunded with
+`below_min_amount`, the delegated cancel batch and the fill + swap. The block only shows that the connector books
+nothing twice from it; the outcome comes from the recorded tx.
 """
 import logging
 import re

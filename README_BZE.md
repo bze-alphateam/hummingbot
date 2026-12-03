@@ -457,8 +457,8 @@ The simulated gas follows from the gas limit, `limit = ceil(simulated × 1.3) + 
 | `MsgExec` with 4 creates (delegated mode) | 577,949 | 781,334 | 596,740 |
 | one create crossing an order another account placed earlier in the same block | 164,858 | 244,316 | 198,647 |
 
-Gas used exceeds the simulated gas by 18,791 (the fee deduction the zero-fee simulation skips) in wallet and delegated
-mode alike, so the 30,000 allowance leaves about 11,000 spare. A create that rested in its simulation but crossed an
+Gas used exceeds the simulated gas by 18,791 to 18,841 (the fee deduction the zero-fee simulation skips) in wallet
+and delegated mode alike, so the 30,000 allowance leaves about 11,000 spare. A create that rested in its simulation but crossed an
 order placed earlier in the same block used 15,000 more on top (0.81 of its limit). The largest share of a gas limit
 used in the run was 0.81.
 
