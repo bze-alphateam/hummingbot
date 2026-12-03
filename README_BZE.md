@@ -1194,6 +1194,8 @@ config of the script.
   tracked order, that order ends `CANCELED` (`merged into order <id> (client order <x>)`); when it merged into an
   untracked one (e.g. placed from the dapp on the same wallet), a warning gives both amounts and the new order keeps
   the amount the bot placed: its maker fills are booked until it is `FILLED`, the rest belongs to the merged-in order.
+  Limitation: that merged-in remainder stays on the book under the bot's order id, its fills are not tracked, and
+  cancelling the bot's order cancels the whole merged order, the merged-in part included.
 - **Stale cancels (4008).** A cancel of an order that is already gone (filled, cancelled from the dapp, merged) is
   refused with tradebin code 4008 `order not found`. The connector reads the blocks up to the latest height (so a fill
   that took it is booked) and ends the order `FILLED` or `CANCELED`. In a batch it drops the cancels whose order is no

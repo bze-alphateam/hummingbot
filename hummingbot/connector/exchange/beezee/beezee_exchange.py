@@ -1446,7 +1446,7 @@ class BeezeeExchange(ExchangePyBase):
                     f"Beezee cancel of order {item.client_order_id} refused: the order is no longer on the book, but the "
                     f"blocks could not be read to book its fills. Leaving it as it is for now."
                 )
-            elif order is not None and not self._is_closed(order):
+            elif order is not None and not order.is_done:
                 state = self._off_book_state(order)
                 self.logger().info(
                     f"Beezee cancel of order {item.client_order_id} refused: order {order.exchange_order_id} is no longer "
@@ -1933,13 +1933,8 @@ class BeezeeExchange(ExchangePyBase):
                 # Settled meanwhile, e.g. filled in full by a block just read.
                 continue
             order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-            if order is None or self._is_closed(order):
+            if order is None or order.is_done:
                 self._pending_cancels.pop(message.client_order_id, None)
-                continue
-            if order.executed_amount_base >= order.amount:
-                # Its fills, read meanwhile, cover it: nothing was left to cancel.
-                self._pending_cancels.pop(message.client_order_id, None)
-                self._update_order_state(order, OrderState.FILLED)
                 continue
             if order_gone and not await self._is_on_book(order):
                 self._pending_cancels.pop(message.client_order_id, None)
@@ -2104,7 +2099,7 @@ class BeezeeExchange(ExchangePyBase):
         if self._pending_cancels.get(message.client_order_id) is not message:
             return
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-        if order is None or self._is_closed(order):
+        if order is None or order.is_done:
             self._pending_cancels.pop(message.client_order_id, None)
             return
         canceled = any(
@@ -2518,10 +2513,7 @@ class BeezeeExchange(ExchangePyBase):
     async def _finish_cancel_without_outcome(self, message: PendingOrderTx, reason: str):
         self._pending_cancels.pop(message.client_order_id, None)
         order = self._order_tracker.fetch_tracked_order(message.client_order_id)
-        if order is None or self._is_closed(order):
-            return
-        if order.executed_amount_base >= order.amount:
-            self._update_order_state(order, OrderState.FILLED)
+        if order is None or order.is_done:
             return
         if await self._is_on_book(order):
             self.logger().warning(
